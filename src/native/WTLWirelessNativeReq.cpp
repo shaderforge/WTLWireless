@@ -8,6 +8,11 @@
 #include "WTLWirelessNative.hpp"
 #include "MtkNativeTrace.hpp"
 #include "MtkChanspec.h"
+#include "MtkChanspec160.h"
+#include "MtkChanInfo.h"
+#include "MtkHe.h"
+#include "MtkBeaconInfo.h"
+#include "MtkWipe.h"
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
@@ -32,15 +37,19 @@ inline bool lqmNoiseSnrEnabled() {
     }
     return state == 1;
 }
-// apple80211_channel flags: band 0x8 = 2.4 GHz, 0x10 = 5 GHz; 0x2 = 20 MHz; 0x80 = active scan allowed.
-// 0 for 6 GHz: Apple's flag for it is not read from ChanSpecConvToApple80211Channel yet, so such a channel is left out.
-inline uint32_t bandFlag(uint8_t band) { return band == MTK_CHAN_2G ? 0x8u : band == MTK_CHAN_5G ? 0x10u : 0u; }
+// apple80211_channel flags: band 0x8 = 2.4 GHz, 0x10 = 5 GHz, 0x2000 = 6 GHz (ChanSpecConvToApple80211Channel, 25G332);
+// 0x2 = 20 MHz; 0x80 = active scan allowed. 6 GHz only reaches here from a v8 core with mtk6g >= 1 (M7 6G).
+inline uint32_t bandFlag(uint8_t band) {
+    return band == MTK_CHAN_2G ? 0x8u : band == MTK_CHAN_5G ? 0x10u : band == MTK_CHAN_6G ? 0x2000u : 0u;
+}
 // the current channel as ChanSpecConvToApple80211Channel writes it (25G241): 0x4 40 MHz (+0x200 extension above),
-// 0x400 80 MHz, 0x100 DFS. 160 MHz is shown as 80 for the same reason as 6 GHz above.
+// 0x400 80 MHz, 0x100 DFS (primary 52-144). M7 O5.2a: 0x800 160 MHz (25G332, width code 5), which the core reports only
+// with mtk160=1 on a 160 MHz link.
 inline uint32_t linkChannelFlags(const mtk_chan &c) {
     uint32_t f = bandFlag(c.band);
     if (c.flags & MTK_CHAN_F_DFS) f |= 0x100;
-    if (c.bw >= MTK_BW_80) f |= 0x400;
+    if (c.bw >= MTK_BW_160) f |= 0x800;
+    else if (c.bw == MTK_BW_80) f |= 0x400;
     else if (c.bw == MTK_BW_40) f |= 0x4u | (c.center > c.chan ? 0x200u : 0u);
     else f |= 0x2;
     return f;
@@ -119,7 +128,8 @@ IOReturn WTLWirelessNativeIf::getGUARD_INTERVAL(apple80211_guard_interval_data *
     mtk_rate_info r;
     if (!rateInfo(&r)) return kNotAssociated;
     store<uint32_t>(d, 0, 1);
-    store<uint32_t>(d, 4, r.short_gi ? 400u : 800u);
+    if (r.phy == MTK_PHY_HE) store<uint32_t>(d, 4, 800u << (r.he_gi <= 2 ? r.he_gi : 0));   // HE: 800 / 1600 / 3200 ns
+    else store<uint32_t>(d, 4, r.short_gi ? 400u : 800u);
     return kIOReturnSuccess;
 }
 
@@ -146,6 +156,37 @@ IOReturn WTLWirelessNativeIf::getMCS_VHT(apple80211_mcs_vht_data *d) {
         store<uint32_t>(d, 0xc, r.bw_mhz);
         store<uint32_t>(d, 0x10, r.short_gi ? 400u : 800u);
     }
+    return kIOReturnSuccess;
+}
+
+// M7 O1.3 (MtkBeaconInfo.h): GET NSS 0x161 follows every 0x27 link quality update (once a second while associated; it was
+// the bulk of MtkNativeRejected), GET MAX_NSS_FOR_AP 0x103 and GET BEACON_INFO 0x15a come from userland every few seconds.
+IOReturn WTLWirelessNativeIf::getNSS(apple80211_nss_data *d) {
+    nativeCall(ctl, 'S', MTK_SLOT(510, 506));
+    if (!d) return kIOReturnBadArgument;
+    mtk_rate_info r;
+    if (!rateInfo(&r)) return kNotAssociated;
+    store<uint32_t>(d, 4, mtk_nss_current(r.nss));
+    return kIOReturnSuccess;
+}
+
+IOReturn WTLWirelessNativeIf::getMAX_NSS_FOR_AP(apple80211_btcoex_max_nss_for_ap_data *d) {
+    nativeCall(ctl, 'S', MTK_SLOT(501, 497));
+    if (!d) return kIOReturnBadArgument;
+    mtk_link_info li;
+    bool up = linkUp() && ops && ops->v2.v1.get_link_info(core, &li) == 0 && li.up;
+    store<uint32_t>(d, 4, mtk_nss_max_for_ap(ctl->chip().nss, up, up ? li.nss : 0));
+    return kIOReturnSuccess;
+}
+
+IOReturn WTLWirelessNativeIf::getBEACON_INFO(apple80211_beacon_info_t *d) {
+    nativeCall(ctl, 'S', MTK_SLOT(508, 504));
+    if (!d) return kIOReturnBadArgument;
+    uint8_t bssid[6];
+    if (!linkUp() || !currentBss(bssid)) return kNotAssociated;
+    uint32_t ieLen = curBss->ie_len > MTK_BSS_IE_MAX ? MTK_BSS_IE_MAX : curBss->ie_len;
+    if (!mtk_beacon_info_fill((uint8_t *)d, curBss->bssid, curBss->beacon_interval, curBss->capability, curBss->ie, ieLen))
+        return kIOReturnError;
     return kIOReturnSuccess;
 }
 
@@ -195,12 +236,26 @@ IOReturn WTLWirelessNativeIf::setINFRA_ENUMERATED(apple80211_infra_enumerated *d
 // apple80211_sup_channel_data: u32 version (1), u32 count, then 12-byte apple80211_channel entries {version 1, channel, flags};
 // the channels come from the core's regulatory domain (every entry is one the core scans and joins)
 namespace {
-IOReturn fillChannels(const mtk_core_ops_v3 *ops, const mtk_core_ops_v6 *ops6, void *core, void *d) {
+// M7 6G: with allow6 (Tahoe, v8 core, mtk6g >= 1) the 6 GHz channels follow 2.4 / 5 GHz (MtkChanInfo.h: the 25G332 buffer
+// holds 400 entries); without it the list is the old one byte for byte.
+IOReturn fillChannels(const mtk_core_ops_v3 *ops, const mtk_core_ops_v6 *ops6, void *core, void *d, bool allow6) {
     if (!d) return kIOReturnBadArgument;
-    mtk_chan list[64];
+    mtk_chan list[MTK_SUPCH_MAX];
     uint32_t n = 0;
     if (ops6) {
-        if (ops6->get_channels2(core, list, 64, &n) != 0) n = 0;
+        if (ops6->get_channels2(core, list, allow6 ? MTK_SUPCH_MAX : 64, &n) != 0) n = 0;
+        if (n > MTK_SUPCH_MAX) n = MTK_SUPCH_MAX;
+        if (allow6) {
+            mtk_ci_chan cl[MTK_SUPCH_MAX];
+            for (uint32_t i = 0; i < n; i++) {
+                cl[i].band = list[i].band;
+                cl[i].chan = (uint8_t)list[i].chan;
+                cl[i].passive = (list[i].flags & MTK_CHAN_F_PASSIVE) != 0;
+                cl[i].dfs = (list[i].flags & MTK_CHAN_F_DFS) != 0;
+            }
+            mtkSupChannels((uint8_t *)d, cl, n, 1);
+            return kIOReturnSuccess;
+        }
     } else {
         uint8_t old[64];
         if (ops->get_channels(core, old, sizeof(old), &n) != 0) n = 0;
@@ -212,7 +267,7 @@ IOReturn fillChannels(const mtk_core_ops_v3 *ops, const mtk_core_ops_v6 *ops6, v
     uint32_t k = 0;
     for (uint32_t i = 0; i < n && i < 64; i++) {
         const uint32_t band = bandFlag(list[i].band);
-        if (!band) continue;
+        if (!band || list[i].band == MTK_CHAN_6G) continue;
         store<uint32_t>(d, 8 + 12 * k, 1);
         store<uint32_t>(d, 8 + 12 * k + 4, list[i].chan);
         store<uint32_t>(d, 8 + 12 * k + 8, band | 0x2u | 0x80u);
@@ -226,12 +281,12 @@ IOReturn fillChannels(const mtk_core_ops_v3 *ops, const mtk_core_ops_v6 *ops6, v
 
 IOReturn WTLWirelessNativeIf::getSUPPORTED_CHANNELS(apple80211_sup_channel_data *d) {
     nativeCall(ctl, 'S', MTK_SLOT(477, 473));
-    return fillChannels(ops, ops6, core, d);
+    return fillChannels(ops, ops6, core, d, sixChannelsShown());
 }
 
 IOReturn WTLWirelessNativeIf::getHW_SUPPORTED_CHANNELS(apple80211_sup_channel_data *d) {
     nativeCall(ctl, 'S', MTK_SLOT(496, 492));
-    return fillChannels(ops, ops6, core, d);
+    return fillChannels(ops, ops6, core, d, sixChannelsShown());
 }
 
 // Slot 470 on 25G241: setMacAddress(mloAddrArray&). The Family's IO80211MacAddressAgent builds the array on its stack
@@ -250,13 +305,13 @@ IOReturn WTLWirelessNativeIf::setMacAddress(mloAddrArray &addresses) {
     uint8_t m[6];
     memcpy(m, &addresses, 6);
     if ((m[0] & 1) || !(m[0] | m[1] | m[2] | m[3] | m[4] | m[5])) {
-        nativeTrace(ctl, "if:setMacAddress %02x:%02x:%02x:%02x:%02x:%02x refused (not unicast)", m[0], m[1], m[2], m[3], m[4], m[5]);
+        nativeTrace(ctl, "if:setMacAddress %s refused (not unicast)", nativeMac(m).s);
         return kIOReturnBadArgument;
     }
     if (!ops4 || !ops4->set_mac || !coreLoop) return kIOReturnNotReady;
     int rc = -2;
     if (coreLoop->runAction(gatedSetMac, this, m, &rc) != kIOReturnSuccess) rc = -2;
-    nativeTrace(ctl, "if:setMacAddress %02x:%02x:%02x:%02x:%02x:%02x -> %d", m[0], m[1], m[2], m[3], m[4], m[5], rc);
+    nativeTrace(ctl, "if:setMacAddress %s -> %d", nativeMac(m).s, rc);
     if (rc == 0) memcpy(curMac, m, 6);
     // WCLJoinManager issues 0x170 before every join and tolerates success and NotPermitted (an address not applied), nothing else
     return rc == 0 ? kIOReturnSuccess : rc == -1 ? kIOReturnBadArgument : kIOReturnNotPermitted;
@@ -268,6 +323,47 @@ IOReturn WTLWirelessNativeIf::gatedSetMac(OSObject *owner, void *mac, void *rc, 
     *(int *)rc = self->ops4->set_mac(self->core, (const uint8_t *)mac);
     return kIOReturnSuccess;
 }
+
+// ---- M7 6G: channel info --------------------------------------------------------------------------------------------------
+// 6 GHz channels / beacons go to the Family only on Tahoe, from a v8 core with mtk6g >= 1 and a 6 GHz firmware.
+bool WTLWirelessNativeIf::sixChannelsShown() const {
+#if defined(MTK_ABI_SEQUOIA)
+    return false;
+#else
+    return ops7 && ctl && ctl->sixLevel() >= 1;
+#endif
+}
+
+#if !defined(MTK_ABI_SEQUOIA)
+// GET 0x1c1 WCL_CHANNELS_INFO (slot 530, Tahoe): the country's channels as apple80211ChannelInfo (MtkChanInfo.h). The Family's
+// WCLDeviceConfiguration::setValidChannelInfo builds its valid-channel set from it, and IO80211ScanCacheStore::validateAndAdd
+// drops every 6 GHz beacon not in that set. Allowed by isCommandProhibited only with mtk6g >= 1 (before: stub, unsupported).
+IOReturn WTLWirelessNativeIf::getWCL_CHANNELS_INFO(apple80211ChannelInfo *d) {
+    nativeCall(ctl, 'S', 530);
+    if (!d) return kIOReturnBadArgument;
+    if (!ops6 || !ops7 || !core) return kIOReturnUnsupported;
+    mtk_sixg_info si;
+    const bool six = ctl->sixLevel(&si) >= 1;
+    mtk_chan list[MTK_SUPCH_MAX];
+    uint32_t n = 0;
+    if (ops6->get_channels2(core, list, MTK_SUPCH_MAX, &n) != 0) n = 0;
+    if (n > MTK_SUPCH_MAX) n = MTK_SUPCH_MAX;
+    mtk_ci_chan cl[MTK_SUPCH_MAX];
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (list[i].band == MTK_CHAN_6G && !six) continue;
+        cl[k].band = list[i].band;
+        cl[k].chan = (uint8_t)list[i].chan;
+        cl[k].passive = (list[i].flags & MTK_CHAN_F_PASSIVE) != 0;
+        cl[k].dfs = (list[i].flags & MTK_CHAN_F_DFS) != 0;
+        k++;
+    }
+    char cc[2] = {si.country[0] ? si.country[0] : 'U', si.country[1] ? si.country[1] : 'S'};
+    uint32_t c = mtkChInfoBuild((uint8_t *)d, cl, k, cc, six && si.allowed);
+    if (sixChInfoCalls++ < 4) nativeTrace(ctl, "wcl:channels info %u entries %c%c 6E=%u", c, cc[0], cc[1], six && si.allowed);
+    return kIOReturnSuccess;
+}
+#endif
 
 // ---- stage C: scan requests and scan-result events ---------------------------------------------------------------------------
 //
@@ -282,12 +378,15 @@ IOReturn WTLWirelessNativeIf::gatedSetMac(OSObject *owner, void *mac, void *rc, 
 namespace {
 const uint32_t kEventScanResult = 0xc9, kEventScanDone = 0xed;
 const uint32_t kBeaconHeader = mtkabi::kBeaconHeader;   // 0x44 on Tahoe, 0x40 on Sequoia (<= WTLWirelessNativeIf::kBeaconHeader)
-void buildBeacon(uint8_t *m, const mtk_bss_info &b) {
+// allow160 (M7 O5.2a): a 160 MHz BSS gets width code 5 (MtkChanspec160.h); false = the old chanspec (160 shown as 80)
+// six (M7 6G): b.band is valid (v8 core) and says 6 GHz: chanspec band 1 from the HE Operation's 6 GHz info (MtkChanspec6g.h)
+void buildBeacon(uint8_t *m, const mtk_bss_info &b, bool allow160, bool six = false) {
     const uint32_t ieLen = b.ie_len > MTK_BSS_IE_MAX ? MTK_BSS_IE_MAX : b.ie_len;
     const uint8_t ssidLen = b.ssid_len > 32 ? 32 : b.ssid_len;
     bzero(m, kBeaconHeader);
     store<uint32_t>(m, 0, ieLen);
-    store<uint16_t>(m, 4, mtkChanspec(b.channel, b.ie, ieLen));
+    if (six) store<uint16_t>(m, 4, mtkChanspecEx(MTK_CS6_BAND_6G, b.channel, b.ie, ieLen, allow160 ? 160u : 80u));
+    else store<uint16_t>(m, 4, mtkChanspec160(b.channel, b.ie, ieLen, allow160));
     memcpy(m + 6, b.ssid, ssidLen);
     m[0x26] = ssidLen;
     m[0x27] = b.channel;
@@ -380,11 +479,16 @@ void WTLWirelessNativeIf::deliverScanResults() {
     memcpy(want, scanSsid, sizeof(want));
     IOLockUnlock(lock);
     if (coreLoop && coreLoop->runAction(gatedSnapBss, this, &n) != kIOReturnSuccess) n = 0;
+    const bool show6 = sixChannelsShown();
+    uint32_t six6Posted = 0, six6Hidden = 0;
     for (uint32_t i = 0; i < n && beaconMsg; i++) {
         const mtk_bss_info &b = bssSnap[i];
         if (!b.channel || b.age_ms > 60000) continue;                                        // not heard in the last minute
         if (wantLen && (b.ssid_len != wantLen || memcmp(b.ssid, want, wantLen))) continue;
-        buildBeacon(beaconMsg, b);
+        const bool six = ops7 && b.band == MTK_CHAN_6G;
+        if (six && !show6) { six6Hidden++; continue; }                                         // M7 6G: never on Sequoia / mtk6g=0
+        if (six) six6Posted++;
+        buildBeacon(beaconMsg, b, ctl->chip().max_bw >= MTK_BW_160, six);   // O5.2a: 160 MHz BSSs shown as such with mtk160=1
         postEvent(kEventScanResult, beaconMsg, kBeaconHeader + load<uint32_t>(beaconMsg, 0));
         posted++;
     }
@@ -392,8 +496,9 @@ void WTLWirelessNativeIf::deliverScanResults() {
     postEvent(kEventScanDone, &status, sizeof(status));
     scansDelivered++;
     scanResultsPosted += posted;
-    char s[96];
+    char s[128];
     snprintf(s, sizeof(s), "requests %u delivered %u results %u (last %u of %u cached)", scansRequested, scansDelivered, scanResultsPosted, posted, n);
+    if (show6 || six6Hidden) snprintf(s + strlen(s), sizeof(s) - strlen(s), ", 6 GHz %u (hidden %u)", six6Posted, six6Hidden);
     setProperty("MtkNativeScan", s);
     if (scanTraced++ < 12) nativeTrace(ctl, "scan:delivered %u of %u", posted, n);
 }
@@ -473,16 +578,32 @@ IOReturn WTLWirelessNativeIf::setWCL_ASSOCIATE(apple80211AssocCandidates *d) {
     if (!bound || !ops || !core || !coreLoop) return kIOReturnNotReady;
     const uint8_t *b = (const uint8_t *)d;
     uint32_t ssidLen = load<uint32_t>(b, 0x1c), keyLen = load<uint32_t>(b, 0x44), cipher = load<uint32_t>(b, 0x48);
-    if (assocTraced++ < 8) nativeTrace(ctl, "assoc:request ssidLen=%u cipher=%u keyLen=%u", ssidLen, cipher, keyLen);
+    // R1 N6: the length of a password (cipher 10) is not traced, only that there is one
+    if (assocTraced++ < 8) nativeTrace(ctl, "assoc:request ssidLen=%u cipher=%u keyLen=%u", ssidLen, cipher, cipher == 10 ? (keyLen ? 1u : 0u) : keyLen);
     if (ssidLen == 0 || ssidLen > 32) return kIOReturnBadArgument;
-    mtk_join_params p;
-    bzero(&p, sizeof(p));
+    // M7 O5.2c (mtksae=1): WPA3-Personal. 25G332 RE (sprint/track-M7-SAE.md): auth_upper at +0x14 (0x1000 WPA3_SAE,
+    // 0x10000 AKM 24), the password in the key blob as cipher 10 (APPLE80211_CIPHER_PWD) with its length at +0x44 and the
+    // bytes at +0x50, transition-disable bits at +0x1e8. The password is never traced; only lengths and the type.
+    mtk_join_sae js;
+    bzero(&js, sizeof(js));
+    mtk_join_params &p = js.p;
     p.version = MTK_USER_API_VERSION;
     p.ssid_len = (uint8_t)ssidLen;
     memcpy(p.ssid, b + 0x20, ssidLen);
-    if (keyLen == 0) p.key_type = MTK_KEY_NONE;                                   // open network
+    uint32_t authUpper = load<uint32_t>(b, 0x14);
+    if (keyLen == 0 && cipher != 10 && !(authUpper & 0x1000)) p.key_type = MTK_KEY_NONE;   // open network (R1 N6: not an SAE request without its password)
     else if (cipher >= 6 && cipher <= 9 && keyLen == 32) { p.key_type = MTK_KEY_PMK; memcpy(p.pmk, b + 0x50, 32); }
-    else return kIOReturnUnsupported;                                             // WEP, SAE, enterprise: not offered
+    else if (saeOn && cipher == 10 && keyLen >= 1 && keyLen <= 64 && (authUpper & 0x1000)) {
+        p.key_type = MTK_KEY_SAE;
+        js.pw_len = (uint8_t)keyLen;
+        memcpy(js.pw, b + 0x50, keyLen);
+        if (b[0x1e8]) js.flags |= MTK_SAE_F_NO_PSK;                               // transition disable: WPA3 only
+        if (assocTraced < 8) nativeTrace(ctl, "assoc:sae upper=%#x td=%#x", authUpper, b[0x1e8]);
+    }
+    else {
+        if (assocTraced < 8) nativeTrace(ctl, "assoc:unsupported upper=%#x cipher=%u", authUpper, cipher);
+        return kIOReturnUnsupported;                                              // WEP, SAE without mtksae, enterprise
+    }
     // The candidate list (WCLJoinRequest::fillAssocCandidatesList / addAssocCandidates on 25G241): u32 count at +0x214,
     // entries of 18 bytes from +0x21c, the BSSID first (N-146 traced the associated AP's address there),
     // then the channel and a u16. The Family picks the BSS; a join that ignores it lands on the core's own favourite and
@@ -493,12 +614,27 @@ IOReturn WTLWirelessNativeIf::setWCL_ASSOCIATE(apple80211AssocCandidates *d) {
         memcpy(p.bssid, b + 0x21c, 6);
         if ((p.bssid[0] & 1) || !(p.bssid[0] | p.bssid[1] | p.bssid[2] | p.bssid[3] | p.bssid[4] | p.bssid[5])) bzero(p.bssid, 6);
     }
-    if (assocTraced < 8) nativeTrace(ctl, "assoc:candidates %u bssid %02x:%02x:%02x:%02x:%02x:%02x rest %02x%02x%02x%02x%02x%02x %02x%02x%02x%02x%02x%02x",
-                                     nCand, p.bssid[0], p.bssid[1], p.bssid[2], p.bssid[3], p.bssid[4], p.bssid[5],
-                                     b[0x222], b[0x223], b[0x224], b[0x225], b[0x226], b[0x227], b[0x228], b[0x229], b[0x22a], b[0x22b], b[0x22c], b[0x22d]);
+    if (assocTraced < 8) {
+        if (nativeDbgMac())
+            nativeTrace(ctl, "assoc:candidates %u bssid %s rest %02x%02x%02x%02x%02x%02x %02x%02x%02x%02x%02x%02x",
+                        nCand, nativeMac(p.bssid).s,
+                        b[0x222], b[0x223], b[0x224], b[0x225], b[0x226], b[0x227], b[0x228], b[0x229], b[0x22a], b[0x22b], b[0x22c], b[0x22d]);
+        else
+            nativeTrace(ctl, "assoc:candidates %u bssid %s", nCand, nativeMac(p.bssid).s);   // the rest holds a second address (O8)
+    }
     int rc = -2;
-    if (coreLoop->runAction(gatedJoin, this, &p, &rc) != kIOReturnSuccess) rc = -2;
-    bzero(&p, sizeof(p));
+    if (coreLoop->runAction(gatedJoin, this, &p, &rc) != kIOReturnSuccess) rc = -2;   // &p == &js (first member)
+    mtk_wipe(&js, sizeof(js));                  // R1 M3: password / PMK; a bzero of a dying local is a dead store at -O2
+    if (rc == -3) {                             // M7 6G: a 6 GHz candidate the core may not join (MtkSixG has the reason)
+        mtk_sixg_info si;
+        ctl->sixLevel(&si);
+        sixJoinRefused++;
+        {
+            if (nativeDbgMac()) nativeTrace(ctl, "assoc:6 GHz join refused (%s), cand %02x%02x %02x%02x", si.why, b[0x222], b[0x223], b[0x228], b[0x229]);
+            else nativeTrace(ctl, "assoc:6 GHz join refused (%s)", si.why);
+        }
+        return kIOReturnUnsupported;
+    }
     if (rc != 0) { nativeTrace(ctl, "assoc:core join=%d", rc); return rc == -1 ? kIOReturnBadArgument : kIOReturnNotReady; }
     IOLockLock(lock);
     wantSsidLen = (uint8_t)ssidLen;
@@ -537,6 +673,14 @@ IOReturn WTLWirelessNativeIf::setWCL_JOIN_ABORT(apple80211_wcl_abort_join *) {
     return kIOReturnSuccess;
 }
 
+// Z1b: SET WCL_ULOFDMA_STATE (0x1cd), from WCL11axManager::updateUlofdmaAction once 11ax is announced and the AP is HE. We
+// advertise no UL OFDMA, so there is nothing to configure: accepted, counted, traced.
+IOReturn WTLWirelessNativeIf::setWCL_ULOFDMA_STATE(apple80211_wcl_ulofdma_state *) {
+    nativeCall(ctl, 'S', MTK_SLOT(611, 603));
+    if (ulofdmaSets++ < 4) nativeTrace(ctl, "wcl:ulofdma state set (no-op) n=%u", ulofdmaSets);
+    return kIOReturnSuccess;
+}
+
 // Link-path requests that configure features the core does not have: accepted and counted (a failure here makes
 // WCLNetManager::setCurrentBSS abort the link-up and leave the network).
 IOReturn WTLWirelessNativeIf::setWCL_LINK_UP_DONE(void *) { nativeCall(ctl, 'S', MTK_SLOT(606, 597)); if (miscTraced++ < 12) nativeTrace(ctl, "wcl:link up done"); return kIOReturnSuccess; }
@@ -571,7 +715,10 @@ IOReturn WTLWirelessNativeIf::getWCL_BSS_INFO(apple80211_beacon_msg *d) {
     if (!d) return kIOReturnBadArgument;
     uint8_t bssid[6];
     if (!currentBss(bssid) || !beaconMsg) return kIOReturnError;
-    buildBeacon(beaconMsg, *curBss);
+    mtk_chan lc;
+    const bool lk = linkChan(&lc);
+    buildBeacon(beaconMsg, *curBss, lk && lc.bw >= MTK_BW_160,   // O5.2a: 160 only while the link is (fallback: 80)
+                ops7 && curBss->band == MTK_CHAN_6G);             // M7 6G
     memcpy(d, beaconMsg, kBeaconHeader + load<uint32_t>(beaconMsg, 0));
     if (bssInfoTraced++ < 4) nativeTrace(ctl, "wcl:bss info answered ch=%u ssidLen=%u ie=%u", curBss->channel, curBss->ssid_len, curBss->ie_len);
     return kIOReturnSuccess;
@@ -606,6 +753,8 @@ IOReturn WTLWirelessNativeIf::getWCL_EXTENDED_BSS_INFO(apple80211_extended_bss_i
     store<uint16_t>(b, 0xd4 + 4, 0xffff);
     uint8_t bssid[6];
     uint32_t nrates = 0, rsnLen = 0;
+    mtk_rate_info ri;
+    const bool he = rateInfo(&ri) && ri.he_active;   // Z1b: the HE map only for an HE association
     if (currentBss(bssid)) {
         const uint8_t *ie = curBss->ie;
         const uint32_t n = curBss->ie_len < MTK_BSS_IE_MAX ? curBss->ie_len : MTK_BSS_IE_MAX;
@@ -624,6 +773,8 @@ IOReturn WTLWirelessNativeIf::getWCL_EXTENDED_BSS_INFO(apple80211_extended_bss_i
                 for (int k = 0; k < 10; k++) b[0xbc + 4 + k] = k < ctl->chip().nss ? v[3 + k] : 0;   // one byte per stream
             } else if (id == 191 && l >= 12 && curBss->channel > 14) {               // VHT Capabilities: RX MCS map
                 store<uint16_t>(b, 0xcc + 4, vhtMapAnd(load<uint16_t>(v, 4), vhtOurMap(ctl->chip().nss)));
+            } else if (he && id == MTK_HE_EID && l >= MTK_HE_CAP_MIN && v[0] == MTK_HE_EXT_CAP) {   // HE Capabilities: RX <= 80
+                store<uint16_t>(b, 0xd4 + 4, mtk_he_map_and(mtk_he_le16(v + 18), mtk_he_own_map(ctl->chip().nss)));
             } else if (id == 0x30 && !rsnLen && l + 2u <= 0x101) {                   // RSN
                 memcpy(b + mtkabi::kExtBssRsn, ie + p, l + 2u);
                 rsnLen = l + 2u;
@@ -811,16 +962,81 @@ void WTLWirelessNativeIf::serviceJoin() {
 // CAN_SEND), then 0x31 interfaces reset complete (u32 1; resetInterfaceHandler -> SSM_EVENT_FW_LOADED -> the 0x1a0003
 // "firmware loaded" notification). WCLConfigManager then loads the card capabilities, the hardware MAC (GET 0x167) and the
 // channel info, and sets the country code it has.
-void WTLWirelessNativeIf::postWclReady() {   // pollControl has already cleared wclReadyPending
+// Z1b3: pollControl, data path up. Mode 1 posts every request. Mode 2 and 3 post once per start and drop later requests
+// (each post reruns WCL's firmware-loaded chain: country SET 0x33, scan 0x1be, net 0x188, roam profile, BG / offload scan);
+// mode 2 also keeps a request pending while awdl0's data path is up and posts it once awdl0 is down.
+void WTLWirelessNativeIf::serviceWclReady() {
+    int pending = __atomic_load_n(&wclReadyPending, __ATOMIC_ACQUIRE);
+    bool awdlUp = false;
+    switch (mtk_wclr_decide(wclReadyEnabled ? wclReadyMode : MTK_WCLR_MODE_OFF, pending, wclReadyPosts, awdlUp)) {
+    case MTK_WCLR_POST:
+        if (!__atomic_exchange_n(&wclReadyPending, false, __ATOMIC_ACQ_REL)) return;
+        wclReadyDeferring = false;
+        postWclReady();
+        return;
+    case MTK_WCLR_DROP:
+        __atomic_store_n(&wclReadyPending, false, __ATOMIC_RELEASE);
+        wclReadyDropped++;
+        wclReadyDeferring = false;
+        if (ctl) ctl->wclReadyDiagPublish();
+        if (miscTraced++ < 12) nativeTrace(ctl, "wcl:repeat driver available refused (mode %u, %u dropped)", wclReadyMode, wclReadyDropped);
+        return;
+    case MTK_WCLR_DEFER:
+        if (wclReadyDeferring) return;
+        wclReadyDeferring = true;
+        wclReadyDeferred++;
+        if (ctl) ctl->wclReadyDiagPublish();
+        if (miscTraced++ < 12) nativeTrace(ctl, "wcl:driver available deferred, awdl0 is up");
+        return;
+    default:
+        return;
+    }
+}
+
+// R3 H2 part 2: see mtk_wclr_decide_cc. The post is the same 0x37 + 0x31 pair; WCL's chain then asks GET 0x1c1 again and
+// sets the country it has (equal to the core's now, so it does not request another reload).
+void WTLWirelessNativeIf::serviceWclCountry() {
+    int pending = __atomic_load_n(&wclCcPending, __ATOMIC_ACQUIRE);
+    bool awdlUp = false;
+    switch (mtk_wclr_decide_cc(wclCcEnabled, pending, wclCcPosts, awdlUp)) {
+    case MTK_WCLR_POST:
+        if (!__atomic_exchange_n(&wclCcPending, false, __ATOMIC_ACQ_REL)) return;
+        wclCcDeferring = false;
+        wclCcPosts++;
+        postWclReady();
+        if (ctl) ctl->wclReadyDiagPublish();
+        return;
+    case MTK_WCLR_DROP:
+        __atomic_store_n(&wclCcPending, false, __ATOMIC_RELEASE);
+        wclCcDropped++;
+        wclCcDeferring = false;
+        if (ctl) ctl->wclReadyDiagPublish();
+        return;
+    case MTK_WCLR_DEFER:
+        if (!wclCcDeferring) {
+            wclCcDeferring = true;
+            if (miscTraced++ < 12) nativeTrace(ctl, "wcl:country reload deferred, awdl0 is up");
+        }
+        return;
+    default:
+        return;
+    }
+}
+
+void WTLWirelessNativeIf::postWclReady() {   // serviceWclReady has already cleared wclReadyPending
     uint8_t avail[0xf8];
     bzero(avail, sizeof(avail));
     store<uint32_t>(avail, 0x00, 3);
     store<uint32_t>(avail, 0x08, 1);
     store<uint32_t>(avail, 0x10, 0xe0821803u);
+    // Z1b3: counted (and the country hold started) before the events: WCL may run its firmware-loaded chain, SET 0x33
+    // included, inside postEvent
+    wclReadyPosts++;
+    
+    if (ctl) ctl->noteWclReadyPosted();
     postEvent(0x37, avail, sizeof(avail));
     uint32_t complete = 1;
     postEvent(0x31, &complete, sizeof(complete));
-    wclReadyPosts++;
     if (miscTraced++ < 12) nativeTrace(ctl, "wcl:driver available + interfaces ready posted (%u)", wclReadyPosts);
 }
 
@@ -833,12 +1049,17 @@ IOReturn WTLWirelessNativeIf::getHW_ADDR(apple80211_hw_mac_address *d) {
     store<uint32_t>(d, 0, 1);
     memcpy((uint8_t *)d + 4, ctl->stationAddress(), 6);
     const uint8_t *m = ctl->stationAddress();
-    if (miscTraced++ < 12) nativeTrace(ctl, "wcl:hw addr %02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5]);
+    if (miscTraced++ < 12) nativeTrace(ctl, "wcl:hw addr %s", nativeMac(m).s);
     return kIOReturnSuccess;
 }
 #endif
 
 IOReturn WTLWirelessNativeIf::setDBRG_ENTROPY(apple80211_drbg_entropy *d) { nativeCall(ctl, 'S', MTK_SLOT(662, 654)); return d ? kIOReturnSuccess : kIOReturnBadArgument; }
+
+IOReturn WTLWirelessNativeIf::setVIRTUAL_IF_CREATE(apple80211_virt_if_create_data *d) {
+    nativeCall(ctl, 'S', MTK_SLOT(558, 558));
+    return kIOReturnUnsupported;
+}
 
 // ---- everything else: generated stubs (unsupported, counted per slot) ---------------------------------------------------------
 #define MTK_IFACE_DEFS

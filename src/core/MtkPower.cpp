@@ -77,6 +77,7 @@ int WTLWireless::clcStage() {
     }
 
     int sent = 0, failed = 0;
+    sixClcSeen = false;                               // R3 M2: the rule of the country in force, not of the first one
     for (int idx = 0; idx < 2; idx++) {
         const uint8_t *c = tables[idx];
         if (!c) continue;
@@ -104,6 +105,7 @@ int WTLWireless::clcStage() {
                 msg[16] = r[0]; msg[17] = r[1];       // alpha2
                 msg[18] = r[2]; msg[19] = r[3];       // type
                 memcpy(msg + 84, data + sOff, sLen);
+                if (sixArg && !sixClcSeen) { memcpy(sixClcRule, r + 4, 4); sixClcSeen = true; }   // M7 6G: diagnostics only
                 if (uniCmd(UNI_SET_POWER_LIMIT, msg, 84 + sLen, false, nullptr, 0, nullptr)) failed++;
                 else sent++;
                 matched++;
@@ -117,21 +119,29 @@ int WTLWireless::clcStage() {
 }
 
 // mt7925_mcu_rate_txpower_band: per-channel SKU limits, 3 channels per message
-int WTLWireless::ratePowerBand(bool is5g, int8_t halfDbm) {
+// fwBand: 1 2.4 GHz, 2 5 GHz, 3 6 GHz (R3 K4: mt76's chan_list_6ghz, 109 channels; mtkr3 0x4 = every odd channel 1-233)
+int WTLWireless::ratePowerBand(uint8_t fwBand, int8_t halfDbm) {
     static const uint8_t ch2[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
     static const uint8_t ch5[] = {36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64, 100, 102, 104, 106, 108, 110,
                                   112, 114, 116, 118, 120, 122, 124, 126, 128, 132, 134, 136, 138, 140, 142, 144, 149, 151,
                                   153, 155, 157, 159, 161, 163, 165, 167, 169, 173, 175, 177};   // 5.9 GHz since mt76 99265f9a
-    const uint8_t *list = is5g ? ch5 : ch2;
-    int n = is5g ? (int)sizeof(ch5) : (int)sizeof(ch2);
+    uint8_t ch6[117];
+    int n6 = 0;
+    if (fwBand == 3) {
+        if (r3Arg & MTK_R3_OLD_SKU6G) for (int i = 0; i < 117; i++) ch6[n6++] = (uint8_t)(1 + 2 * i);
+        else n6 = (int)mtk_six_sku_channels(ch6);
+    }
+    bool is5g = fwBand != 1;
+    const uint8_t *list = fwBand == 3 ? ch6 : is5g ? ch5 : ch2;
+    int n = fwBand == 3 ? n6 : is5g ? (int)sizeof(ch5) : (int)sizeof(ch2);
     static uint8_t msg[52 + 3 * (1 + SKU_LEN)];
     int failed = 0;
-    for (int i = 0; i < n; i += 3) {
+    for (int i = 0; i < n && !fwDead; i += 3) {         // R3 K4: no 3 s wait per message once the firmware is gone
         int num = n - i < 3 ? n - i : 3;
         bzero(msg, 52);
         put16(msg + 4, 1);                            // tag
         msg[12] = (uint8_t)num;                       // n_chan
-        msg[13] = is5g ? 2 : 1;                       // band
+        msg[13] = fwBand;                             // band
         msg[14] = (i + num >= n) ? 1 : 0;             // last_msg
         msg[16] = (uint8_t)country[0]; msg[17] = (uint8_t)country[1];   // alpha2
         uint8_t *p = msg + 52;
@@ -158,9 +168,16 @@ int WTLWireless::ratePowerBand(bool is5g, int8_t halfDbm) {
 int WTLWireless::powerStage(bool afterDomain) {
     if (!powerOn) { setProperty("MtkW9Power", "off (MtkPower false)"); return 0; }
     if (!afterDomain) { clcResult = clcStage(); return clcResult; }
-    int f2 = ratePowerBand(false, 40), f5 = ratePowerBand(true, 46);
-    char s[96];
+    int f2 = ratePowerBand(1, 40), f5 = ratePowerBand(2, 46), f6 = 0;
+    // M7 6G: the 6 GHz SKU at the country's 6 GHz EIRP (wireless-regdb: CH 23 dBm, US 12 dBm), only with mtk6g >= 1 and a
+    // 6 GHz rule; the firmware's CLC table still applies on top
+    uint8_t c6[MTK_REG6_MAX_CH];
+    int8_t dbm6 = 0;
+    bool six = sixChannels(c6, nullptr, &dbm6) != 0 && dbm6 > 0;
+    if (six) f6 = ratePowerBand(3, (int8_t)(2 * (dbm6 > 23 ? 23 : dbm6)));
+    char s[128];
     snprintf(s, sizeof(s), "clc %d, sku 2g failed %d, sku 5g failed %d", clcResult, f2, f5);
+    if (six) snprintf(s + strlen(s), sizeof(s) - strlen(s), ", sku 6g %d dBm failed %d", dbm6 > 23 ? 23 : dbm6, f6);
     setProperty("MtkW9Power", s);
-    return f2 || f5 ? -1 : 0;
+    return f2 || f5 || f6 ? -1 : 0;
 }

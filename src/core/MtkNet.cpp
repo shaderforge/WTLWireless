@@ -29,9 +29,10 @@
 #include "WTLWireless.hpp"
 #include "MtkCrypto.h"
 #include <kern/clock.h>
+#include <pexpert/pexpert.h>
 
 namespace {
-constexpr uint16_t AP_WCID = 1;                  // same as MtkJoin.cpp
+constexpr uint16_t AP_WCID = 1;
 constexpr uint8_t LMAC_AC_BE = 1;
 constexpr uint8_t RATE_IDX_OFDM6 = 18, RATE_IDX_OFDM12 = 20, RATE_IDX_OFDM24 = 22;
 constexpr uint32_t DMA_CTL_LAST_SEC0 = 1u << 30;
@@ -62,7 +63,6 @@ bool WTLWireless::txSlotReady(bool force) {
     if (txBusy[s]) {
         if (!force && ticks - txBusyAt[s] < TX_LOST_TICKS) return false;
         txRelease(s);
-        txLostFree++;
     }
     return true;
 }
@@ -78,21 +78,19 @@ void WTLWireless::txSweep() {
     for (uint16_t i = 0; i < txData.n; i++)
         if (txBusy[i] && ticks - txBusyAt[i] >= TX_LOST_TICKS) {
             txRelease(i);
-            txLostFree++;
         }
 }
 
-// TXD + hw txp for the frame already at slot + 128, then kick ring 0
-// rate 0 = no FIXED_RATE (firmware rate control from STA_REC_RA); protect = TXD3 PROTECT_FRAME (hardware CCMP
-// with the installed key, the frame carries FC Protected)
+// A token the firmware never released. AWDL ones (txAwdl) feed the AWDL breaker (mtkawdlfix 0x20000).
 void WTLWireless::txQueue(uint32_t flen, uint8_t qIdx, uint8_t ftype, uint8_t stype, uint8_t rate, bool mcast, bool status,
-                      uint32_t hdrLen, uint8_t tid, bool protect) {
+                      uint32_t hdrLen, uint8_t tid, bool protect, uint16_t wcid) {
+    if (wcid == 0xffff) wcid = AP_WCID;
     uint16_t slot = txData.head;
     uint8_t *w = txData.bufs.va + slot * txData.bufSize;
     uint32_t pa = txData.bufs.iova + slot * txData.bufSize;
     bzero(w, 128);
     put32(w + 0, (flen + 32) | (0u << 23) | ((uint32_t)qIdx << 25));            // TX_BYTES, PKT_FMT CT, Q_IDX
-    put32(w + 4, AP_WCID | (2u << 14) | ((hdrLen / 2) << 16) | ((uint32_t)(tid & 0xf) << 21) |
+    put32(w + 4, (uint32_t)wcid | (2u << 14) | ((hdrLen / 2) << 16) | ((uint32_t)(tid & 0xf) << 21) |
                  (rate ? 1u << 31 : 0));                                       // WLAN_IDX, HDR 802.11, HDR_INFO, TID, FIXED_RATE
     put32(w + 8, ((uint32_t)ftype << 4) | stype);                                 // FRAME_TYPE, SUB_TYPE
     // BA_DISABLE with TX status or a fixed rate, as at the end of mt7925_mac_write_txwi; PROTECT_FRAME with a key
@@ -124,6 +122,22 @@ bool WTLWireless::txMgmt(const uint8_t *frame, uint32_t len, uint8_t subtype, ui
     if (!txSlotReady(true)) return false;                              // ring full: do not overwrite the head slot
     memcpy(txData.bufs.va + txData.head * txData.bufSize + 128, frame, len);
     txQueue(len, qIdx, 0, subtype, RATE_IDX_OFDM6, false, true, 24, tid);
+    for (int t = 0; t < 2000; t++) {
+        if ((rawRead(txData.regs + 12) & 0xffff) == txData.head) return true;
+        IODelay(100);
+    }
+    return false;
+}
+
+// M7 O5.2c: a robust management frame (deauthentication, SA Query) under the pairwise key: FC Protected and TXD3
+// PROTECT_FRAME, the hardware adds the CCMP header and MIC as for EAPOL after the PTK (txEapol)
+// M7 PMF: qIdx / tid as txMgmt (block ack requests go on AC_BE with TXD TID MT_TX_ADDBA)
+bool WTLWireless::txMgmtProt(uint8_t *frame, uint32_t len, uint8_t subtype, uint8_t qIdx, uint8_t tid) {
+    if (len > 1900 || len < 24) return false;
+    if (!txSlotReady(true)) return false;
+    frame[1] |= 0x40;
+    memcpy(txData.bufs.va + txData.head * txData.bufSize + 128, frame, len);
+    txQueue(len, qIdx, 0, subtype, RATE_IDX_OFDM6, false, true, 24, tid, true);
     for (int t = 0; t < 2000; t++) {
         if ((rawRead(txData.regs + 12) & 0xffff) == txData.head) return true;
         IODelay(100);
@@ -164,12 +178,16 @@ void WTLWireless::txFree(const uint8_t *p, uint32_t len) {
 // lost. Nothing in here issues a firmware command or changes join / security state.
 void WTLWireless::rxFrame(const uint8_t *p, uint32_t len) {
     if (!(rxCtrl & DMA_CTL_LAST_SEC0)) { rxPartial++; return; }
-    if (len < 32) { rxBad++; return; }
+    if (len < 32) { rxBad++; rxBadWhy[0]++; return; }
     uint32_t rxd0 = le32(p), rxd1 = le32(p + 4), rxd2 = le32(p + 8), rxd3 = le32(p + 12);
     uint32_t total = rxd0 & 0xffff;
     if (total && total < len) len = total;
-    if (rxd2 & ((1u << 23) | (1u << 24))) { rxBad++; return; }        // AMSDU_ERR, MAX_LEN_ERROR
-    if (rxd3 & (1u << 24)) { rxBad++; return; }                       // FCS_ERR
+    if (rxd2 & (1u << 23)) { rxBad++; rxBadWhy[1]++; return; }        // AMSDU_ERR
+    if (rxd2 & (1u << 24)) { rxBad++; rxBadWhy[2]++; return; }        // MAX_LEN_ERROR
+    if (rxd3 & (1u << 24)) {
+        rxBad++; rxBadWhy[3]++;
+        return;
+    }        // FCS_ERR
     if (rxd1 & ((1u << 25) | (1u << 26))) { rxIcvErr++; return; }     // ICV / CCMP MIC / TKIP MIC error
     uint32_t secMode = (rxd2 >> 16) & 0x1f;                           // RXD2 SEC_MODE: 0 none, 2 TKIP, 4 CCMP
     bool decrypted = secMode != 0 && !(rxd1 & ((1u << 23) | (1u << 24)));   // and no CM / CLM error
@@ -183,12 +201,12 @@ void WTLWireless::rxFrame(const uint8_t *p, uint32_t len) {
         }
     }
     uint32_t off = rxFrameOffset(rxd1, rxd2);
-    if (off + 14 > len) { rxBad++; return; }
+    if (off + 14 > len) { rxBad++; rxBadWhy[4]++; return; }
     const uint8_t *f = p + off;
     uint32_t flen = len - off;
 
     if (rxd2 & (1u << 7)) {                                           // HDR_TRANS: the firmware made it 802.3
-        if (rxd2 & (1u << 25)) { rxBad++; return; }
+        if (rxd2 & (1u << 25)) { rxBad++; rxBadWhy[5]++; return; }
         rxTrans++;
         rxTranslated(p, len, f, flen, rxd1, secMode, decrypted, hasPn, pn);
         return;
@@ -196,7 +214,7 @@ void WTLWireless::rxFrame(const uint8_t *p, uint32_t len) {
 
     uint16_t fc = le16(f);
     uint8_t type = (fc >> 2) & 3, sub = (fc >> 4) & 0xf;
-    if (flen < 24) { rxBad++; return; }
+    if (flen < 24) { rxBad++; rxBadWhy[6]++; return; }
     if (type == 1) {                                                  // control: BlockAckReq from the AP
         if (sub == 8 && !memcmp(f + 4, mac, 6) && !memcmp(f + 10, tgtBssid, 6)) rxBar(f, flen);
         else if (rxDropOn) mtk_rxdrop_note(&rxDrop, MTK_RXDROP_CTRL_OTHER, f, flen);
@@ -204,15 +222,19 @@ void WTLWireless::rxFrame(const uint8_t *p, uint32_t len) {
     }
     if (type == 0) {
         if ((sub == 8 || sub == 5) && flen >= 36 && !(f[10] & 1) && !memcmp(f + 10, f + 16, 6)) {
-            bssNoteFrame(f, flen, rxRssi(p, len, rxd1));              // beacons keep the cache fresh while associated
+            // beacons keep the cache fresh while associated; R3 H3: with the RXD3 channel hint as in mtkParseFrame
+            bssNoteFrame(f, flen, rxRssi(p, len, rxd1), sixArg ? p[13] : 0);
             return;
         }
+        // M7 O5.2c: with PMF in force, robust management frames are checked first (BIP, protection, SA Query)
+        if (tgtMfp && ptkInstalled && pmfRxMgmt(f, flen, decrypted, secMode, hasPn, pn)) return;
         bool mgmtUsed = false;                                        // for the phase 0 drop counter only
-        if (sub == 13 && flen >= 28 && f[24] == 3 && !memcmp(f + 4, mac, 6) && !memcmp(f + 16, tgtBssid, 6)) {
+        bool fromAp = mtk_mgmt_src(f, flen, tgtBssid) == MTK_MGMT_FROM_AP;   // R1 K2: A2 and A3 are the BSSID
+        if (sub == 13 && flen >= 28 && f[24] == 3 && !memcmp(f + 4, mac, 6) && fromAp) {
             baQueue(f, flen);                                         // action: block ack (ADDBA / DELBA), handled in tick
             mgmtUsed = true;
         }
-        if ((sub == 12 || sub == 10) && !memcmp(f + 4, mac, 6) && !memcmp(f + 16, tgtBssid, 6) && flen >= 26) {
+        if ((sub == 12 || sub == 10) && !memcmp(f + 4, mac, 6) && fromAp && flen >= 26) {
             mgmtUsed = true;
             lastDeauth = (uint32_t)sub << 16 | le16(f + 24);         // subtype << 16 | reason
             deauths++;
@@ -241,7 +263,7 @@ void WTLWireless::rxFrame(const uint8_t *p, uint32_t len) {
         if (f[24] & 0x80) { rxAmsdu++; return; }                      // A-MSDU (not advertised beyond 3839, dropped)
         if (f[1] & 0x80) h += 4;                                      // HT control (Order)
     }
-    if (flen < h + 8) { rxBad++; return; }
+    if (flen < h + 8) { rxBad++; rxBadWhy[7]++; return; }
     const uint8_t *l = f + h;
     if (memcmp(l, kSnap, 6) && memcmp(l, kBridgeTunnel, 6)) { rxNonSnap++; return; }
     bool eapol = l[6] == 0x88 && l[7] == 0x8e;
@@ -293,7 +315,7 @@ void WTLWireless::addbaDecline(const uint8_t *f, uint32_t flen) {
     r[29] = f[27];                              // BA parameter set as requested
     r[30] = f[28];
     put16(r + 31, 0);                           // timeout
-    txMgmt(r, sizeof(r), 13);
+    baTx(r, sizeof(r), 0x10, 0, &baSt.decl_tx, &baSt.resp_tx_prot, &baSt.resp_tx_fail);   // M7 PMF: protected under PMF
     addbaDeclined++;
 }
 
@@ -304,8 +326,9 @@ void WTLWireless::txStatus(const uint8_t *p, uint32_t len) {
     for (uint32_t o = 8; o + 32 <= len; o += 32) {
         uint32_t w[8];
         for (int i = 0; i < 8; i++) w[i] = le32(p + o + 4 * i);
-        if (((w[0] >> 23) & 3) > 1) continue;                     // TXS_FORMAT
-        if (((w[2] >> 16) & 0xfff) != AP_WCID) continue;
+        if (((w[0] >> 23) & 3) > 1) continue;   // TXS_FORMAT
+        uint16_t twcid = (uint16_t)((w[2] >> 16) & 0xfff);
+        if (twcid != AP_WCID) continue;
         txsRecords++;
         memcpy(txsLast, w, sizeof(txsLast));
         uint32_t rate = w[0] & 0x3fff;
@@ -315,6 +338,10 @@ void WTLWireless::txStatus(const uint8_t *p, uint32_t len) {
         txsBw[((w[0] >> 29) & 7) & 3]++;
         if (w[0] & (7u << 16)) txsAckErr++;
         txsPwrSum += (int8_t)(w[1] & 0xff);
+        {
+            uint32_t tr = (w[5] >> 25) & 0x1f;                     // 0 = not reported, counts as one
+            txsTries[tr <= 1 ? 0 : tr == 2 ? 1 : tr == 3 ? 2 : tr < 8 ? 3 : 4]++;
+        }
         txsCountSum += (w[5] >> 25) & 0x1f;
         txsDelaySum += w[2] & 0xffff;                              // TXS2 TX_DELAY
         uint32_t seq = w[1] >> 20;                                 // TXS1 SEQNO: does the hardware number frames?
@@ -603,6 +630,7 @@ void WTLWireless::tick() {
         uint32_t m2 = supp.m2;                  // before the teardown clears the supplicant
         bool wasUp = prev == 5;
         bool shortLink = wasUp && ticks - linkUpAt < 10000;
+        he160LinkEnded();                       // O5.2a: only on a 160 MHz link (two early losses hold 160 MHz off)
         joinTeardown(0);
         if (!wasUp) {
             // thrown out during the join: a deauth after our message 2 is the wrong-passphrase signature
@@ -623,6 +651,8 @@ void WTLWireless::tick() {
                  lastResult);
         step(s);
     }
+    if (he160BcnEvent) he160Service();
+    pmfService();
     secService();
     joinService();
     scanService();
@@ -635,7 +665,7 @@ void WTLWireless::tick() {
     if (ticks % 10 == 0) rxBaTimeouts();
     if (amsduHead && ticks - amsduAt >= 10) amsduRelease();           // the last subframe never came
     if (ticks % 1000 == 0) bssAge();
-    if (countryPending && ticks % 100 == 0) countryService();
+    if (regCs.pending && ticks % 100 == 0) countryService();
     txInflightMax = txBaState == 2 ? txCapBa : txCapNoBa;
     if (linkUp && portOpen && htActive && txBaOn && txPackets > 200 && (txBaState == 0 || (txBaState == 1 && txBaRequests < 4)) &&
         (int32_t)(ticks - txBaNextTick) >= 0)
@@ -644,7 +674,69 @@ void WTLWireless::tick() {
         w6Pass = true;
         step("W6 pass: en1 passing traffic");
     }
-    if (ticks % 1000 == 0) publishW6();
+    if (ticks % 1000 == 0) {
+        // O4: one tick is 1 ms (publishW6 runs every 1000), so the difference is packets per second
+        uint32_t dtx = txPackets - ppsPrevTx, drx = rxPackets - ppsPrevRx;
+        ppsPrevTx = txPackets;
+        ppsPrevRx = rxPackets;
+        if (dtx > ppsPeakTx) ppsPeakTx = dtx;
+        if (drx > ppsPeakRx) ppsPeakRx = drx;
+        publishW6();
+    }
+}
+
+// M7 O5.2a: our AP announced a channel switch, or its beacon left 160 MHz / our center while we were on it. The firmware
+// records describe the old channel and width, so instead of following (and hanging there): leave, hold 160 MHz off for a
+// while when the link was 160 MHz, and let the manager (or macOS) rejoin, after a scan, wherever the AP went.
+void WTLWireless::he160Service() {
+    uint8_t ev = he160BcnEvent;
+    he160BcnEvent = 0;
+    if (!ev || joinState != 5) return;
+    char d[64];
+    if (ev == 1) {
+        he160CsaSeen++;
+        snprintf(d, sizeof(d), "CSA to ch %u in %u beacons", he160CsaCh, he160CsaCount);
+    } else {
+        snprintf(d, sizeof(d), "beacon now ch %u width code %u", he160CsaCh, he160CsaCount);
+    }
+    bool was160 = he160Active;
+    if (was160) he160Fallback(MTK_160_FB_CSA, d);
+    else {
+        char s[96];
+        snprintf(s, sizeof(s), "channel switch on an 80 MHz link (%s), rejoining", d);
+        step(s);
+        he160Publish(s);
+    }
+    // the cache entry follows the AP, so the rejoin goes there. R3 H6: on 6 GHz only to a 6 GHz channel number (an ECSA to
+    // another band is left to the scan)
+    bool six = tgtSix();
+    // ECSA: a channel number alone is ambiguous across bands (5 is a 2.4 GHz and a 6 GHz channel). When the operating class
+    // names another band than the link is in, the cache entry stays and the scan finds the AP.
+    int csaBand = ev == 1 && he160CsaClass ? mtk_opclass_band(he160CsaClass, nullptr) : 0;
+    bool otherBand = csaBand && csaBand != (six ? 3 : (tgtCh > 14 ? 2 : 1));
+    if (otherBand) {
+        char s[96];
+        snprintf(s, sizeof(s), "ECSA operating class %u names another band, rejoin by scan", he160CsaClass);
+        step(s);
+    }
+    if (ev == 1 && he160CsaCh && !otherBand && (!six || mtk_six_valid_ch(he160CsaCh)))
+        for (int i = 0; i < nBss; i++)
+            if (!memcmp(bss[i].bssid, tgtBssid, 6)) { bss[i].ch = he160CsaCh; break; }
+    // R3 H6: the AP is still on the old channel for count beacons; rejoining before it moved finds the old beacon (with the
+    // CSA in it) and leaves again. Wait out the count (beacon interval from the cache, at most 3 s) before the rejoin.
+    uint32_t wait = REJOIN_DELAY_TICKS;
+    if (ev == 1 && he160CsaCount > 1) {
+        uint32_t ms = (uint32_t)he160CsaCount * (tgtBcnInt ? tgtBcnInt : 100u) * 1024u / 1000u;
+        if (ms > 3000) ms = 3000;
+        if (ms + 200 > wait) wait = ms + 200;
+    }
+    joinTeardown(3);                            // reason 3: leaving
+    lastResult = MTK_JOIN_AP_LEFT;
+    cmFails = 0;
+    rejoinAt = ticks + wait;
+    rejoinPending = true;
+    scanWanted = true;
+    cmKick = true;
 }
 
 void WTLWireless::publishW6() {
@@ -657,35 +749,6 @@ void WTLWireless::publishW6() {
     setNum("MtkW6TxFreed", txFreed);
     setNum("MtkW6TxFreeBadVer", txFreeBadVer);
     setNum("MtkW6TxLostFree", txLostFree);
-    setNum("MtkW6TxFailed", txFailed);
-    setNum("MtkW6TxCapped", txCapped);
-    setNum("MtkW8AddbaDeclined", addbaDeclined);
-    setNum("MtkW8RxAmsdu", rxAmsdu);
-    if (txsRecords) {
-        char t[200];
-        snprintf(t, sizeof(t), "n %u ackerr %u avg_tries x10 %u avg_pwr x10 %d mode %u/%u/%u/%u/%u nss %u/%u mcs0-9 %u/%u/%u/%u/%u/%u/%u/%u/%u/%u bw %u/%u/%u",
-                 txsRecords, txsAckErr, txsCountSum * 10 / txsRecords, (int)(txsPwrSum * 10 / (int32_t)txsRecords),
-                 txsMode[0], txsMode[1], txsMode[2], txsMode[4], txsMode[8], txsNss[0], txsNss[1],
-                 txsMcs[0], txsMcs[1], txsMcs[2], txsMcs[3], txsMcs[4], txsMcs[5], txsMcs[6], txsMcs[7], txsMcs[8], txsMcs[9],
-                 txsBw[0], txsBw[1], txsBw[2]);
-        setProperty("MtkW9Txs", t);
-        snprintf(t, sizeof(t), "%08x %08x %08x %08x %08x %08x %08x %08x", txsLast[0], txsLast[1], txsLast[2], txsLast[3],
-                 txsLast[4], txsLast[5], txsLast[6], txsLast[7]);
-        setProperty("MtkW9TxsLast", t);
-        setNum("MtkW9TxsAvgDelay", txsDelaySum / txsRecords);
-        setNum("MtkW9TxsSeqSpan", txsSeqSpan);
-    }
-    setNum("MtkW9TxFreeHeaders", tfHeaders);
-    setNum("MtkW9TxFreeAttempts", tfAttempts);
-    setNum("MtkW9TxFreeStatErr", tfStatErr);
-    char b[200];
-    snprintf(b, sizeof(b), "rx sessions %u buffered %u dup %u timeout %u bar %u delba %u | tx state %u req %u status %u win %u ssn %u | rc %d",
-             baRxSessions, baBuffered, baDup, baTimeoutRelease, barRx, delbaRx, txBaState, txBaRequests, baTxStatus, txBaWin,
-             txBaSsn, (int)baLastRc);
-    setProperty("MtkW9Ba", b);
-    setNum("MtkW6TxInFlightPeak", txInFlightPeak);
-    setNum("MtkW6RxPackets", rxPackets);
-    setNum("MtkW6RxBad", rxBad);
     setNum("MtkW6RxPartial", rxPartial);
     setNum("MtkW6RxTrans", rxTrans);
     char ti[96];
@@ -858,60 +921,18 @@ const mtk_core_ops_v6 WTLWireless::kOpsV6 = {
     &WTLWireless::opGetChipInfo, &WTLWireless::opGetChannels2, &WTLWireless::opGetLinkChan,
 };
 
-IOReturn WTLWireless::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
-                                       void *param3, void *param4) {
-    if (functionName && functionName->isEqualTo(MTK_CORE_OPS_V6)) {
-        if (!param1 || !param2) return kIOReturnBadArgument;
-        *(const mtk_core_ops_v6 **)param1 = &kOpsV6;
-        *(void **)param2 = this;
-        return kIOReturnSuccess;
-    }
-    if (functionName && functionName->isEqualTo(MTK_CORE_OPS_V1)) {
-        if (!param1 || !param2) return kIOReturnBadArgument;
-        *(const mtk_core_ops **)param1 = &kOps;
-        *(void **)param2 = this;
-        return kIOReturnSuccess;
-    }
-    if (functionName && functionName->isEqualTo(MTK_CORE_OPS_V2)) {
-        if (!param1 || !param2) return kIOReturnBadArgument;
-        *(const mtk_core_ops_v2 **)param1 = &kOpsV2;
-        *(void **)param2 = this;
-        return kIOReturnSuccess;
-    }
-    if (functionName && functionName->isEqualTo(MTK_CORE_OPS_V3)) {
-        if (!param1 || !param2) return kIOReturnBadArgument;
-        *(const mtk_core_ops_v3 **)param1 = &kOpsV3;
-        *(void **)param2 = this;
-        return kIOReturnSuccess;
-    }
-    if (functionName && functionName->isEqualTo(MTK_CORE_OPS_V4)) {
-        if (!param1 || !param2) return kIOReturnBadArgument;
-        *(const mtk_core_ops_v4 **)param1 = &kOpsV4;
-        *(void **)param2 = this;
-        return kIOReturnSuccess;
-    }
-    if (functionName && functionName->isEqualTo(MTK_CORE_OPS_V5)) {
-        if (!param1 || !param2) return kIOReturnBadArgument;
-        *(const mtk_core_ops_v5 **)param1 = &kOpsV5;
-        *(void **)param2 = this;
-        return kIOReturnSuccess;
-    }
-    if (functionName && functionName->isEqualTo(MTK_CORE_FE_DECLINED)) {
-        feDeclined = true;                      // the tick's frontEndService starts the Ethernet front end
-        return kIOReturnSuccess;
-    }
-    if (functionName && functionName->isEqualTo(MTK_CORE_FE_CLAIM)) {
-        // usually before netStage: WTLWirelessNative probes as soon as start() publishes the core
-        feClaimed = true;
-        if (feFallbackCall) setNum("MtkFrontEndClaimMs", ticks - feWantedAt);
-        else setProperty("MtkFrontEndClaimMs", "before the wait began");
-        return kIOReturnSuccess;
-    }
-    return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
-}
+// M7 6G: v6 + get_sixg; mtk_bss_info.band and get_link_chan's MTK_CHAN_6G are valid from here on
+const mtk_core_ops_v7 WTLWireless::kOpsV7 = {
+    {{{{{{MTK_CORE_API_V7, sizeof(mtk_core_ops_v7), &WTLWireless::opSetCallbacks, &WTLWireless::opTx, &WTLWireless::opSetEnabled,
+          &WTLWireless::opGetMac, &WTLWireless::opGetLinkInfo},
+         &WTLWireless::opScan, &WTLWireless::opResults, &WTLWireless::opJoin, &WTLWireless::opDisconnect, &WTLWireless::opStatus},
+        &WTLWireless::opSetMode, &WTLWireless::opGetBss, &WTLWireless::opGetChannels, &WTLWireless::opTxBytes},
+       &WTLWireless::opSetMac},
+      &WTLWireless::opGetRateInfo, &WTLWireless::opSetCountry},
+     &WTLWireless::opGetChipInfo, &WTLWireless::opGetChannels2, &WTLWireless::opGetLinkChan},
+    &WTLWireless::opGetSixg,
+};
 
-// Register or remove the front end under the gate, so a running tick never sees half a table. A v1 table
-// (WTLWirelessEth) or a v2 table (scan_done / join_result added) is accepted.
 int WTLWireless::opSetCallbacks(void *core, const mtk_fe_callbacks *cb) {
     WTLWireless *self = static_cast<WTLWireless *>(core);
     if (cb) {
@@ -1001,8 +1022,16 @@ int WTLWireless::opGetChipInfo(void *core, mtk_chip_info *out) {
     r.hw_he = c->he;
     r.hw_eht = c->eht;
     r.bands = c->bands & (MTK_CAP_2G | MTK_CAP_5G);                   // 6 GHz needs SAE
+    if (self->sixHw()) r.bands |= MTK_CAP_6G;                           // M7 6G: mtk6g >= 1 (scan / show; joins per MtkSixG)
     r.nss = c->nss < 2 ? c->nss : 2;                                  // the rate tables stop at two streams
     r.max_bw = c->maxBw < MTK_BW_80 ? c->maxBw : (uint8_t)MTK_BW_80;  // joinChannel uses 160 as 80
+    // M7 O5.2a: with mtk160=1 (and HE joins) the core joins at 160 MHz where the AP offers it: the front end reports 160 MHz
+    // scan results then. Without the boot-arg 80, as before.
+    if (self->he160Arg && self->heArg && c->maxBw >= MTK_BW_160 && self->maxBw >= MTK_BW_80) r.max_bw = MTK_BW_160;
+    // Z1b: 11ax may be announced (capability bit 143) only with mtkhe=1 on an MT7925 whose firmware reports HE. macOS reads the
+    // capabilities once per firmware load, so this is decided here, not per join; a join that falls back to VHT shows in
+    // MtkHeJoinFallback / MtkHeMcuErr.
+    r.he = (uint8_t)mtk_he_advertise(self->heArg, c->id == 0x7925 && c->he, self->fwHe);
     uint32_t n = out->size < sizeof(r) ? out->size : (uint32_t)sizeof(r);
     r.size = n;
     memcpy(out, &r, n);
@@ -1014,7 +1043,7 @@ int WTLWireless::opGetLinkChan(void *core, mtk_chan *out) {
     if (!out) return -1;
     bzero(out, sizeof(*out));
     if (!self->linkUp) return -2;
-    out->band = self->tgtCh > 14 ? MTK_CHAN_5G : MTK_CHAN_2G;         // no 6 GHz joins yet
+    out->band = self->tgtSix() ? MTK_CHAN_6G : self->tgtCh > 14 ? MTK_CHAN_5G : MTK_CHAN_2G;   // M7 6G
     out->bw = self->htActive ? self->chBw : 0;
     out->chan = self->tgtCh;
     out->center = out->bw ? self->chCenter : self->tgtCh;
@@ -1043,9 +1072,7 @@ int WTLWireless::coreSetMac(const uint8_t m[6]) {
         setNum("MtkMacChangeRefused", (uint32_t)rc);
         return -2;
     }
-    char s[18];
-    snprintf(s, sizeof(s), "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    setProperty("MtkMacAddr", s);
+    setProperty("MtkMacAddr", macStr(mac).s);
     setNum("MtkMacChanges", ++macChanges);
     cmKick = true;
     return 0;
@@ -1061,22 +1088,27 @@ void WTLWireless::opSetEnabled(void *core, int enabled) {
 static const uint16_t kRate20[10] = { 65, 130, 195, 260, 390, 520, 585, 650, 780, 867 };
 static const uint16_t kRate40[10] = { 135, 270, 405, 540, 810, 1080, 1215, 1350, 1620, 1800 };
 static const uint16_t kRate80[10] = { 293, 585, 878, 1170, 1755, 2340, 2633, 2925, 3510, 3900 };
+static const uint16_t kRate160[10] = { 585, 1170, 1755, 2340, 3510, 4680, 5265, 5850, 7020, 7800 };   // O5.2a
 // legacy rates in 100 kbit/s by hardware rate code: CCK 0-3 (4-7 short preamble), OFDM codes 8-15 (mt76 mt76_rates)
 static const uint16_t kCck[4] = { 10, 20, 55, 110 };
 static const uint16_t kOfdm[8] = { 480, 240, 120, 60, 540, 360, 180, 90 };
 
 static uint32_t phyKbps(uint8_t mcs, uint8_t nss, uint8_t bw, bool sgi) {
     if (mcs > 9) mcs = 9;
-    uint32_t r = (bw == 2 ? kRate80 : bw == 1 ? kRate40 : kRate20)[mcs] * 100u * (nss ? nss : 1);
+    uint32_t r = (bw >= 3 ? kRate160 : bw == 2 ? kRate80 : bw == 1 ? kRate40 : kRate20)[mcs] * 100u * (nss ? nss : 1);
     return sgi ? r * 10 / 9 : r;
 }
 
 // Rate of the last TX status (TXS0 rate: mode 9:6, nss 13:10, index 5:0; BW 31:29), else the negotiated maximum
 void WTLWireless::rateInfo(mtk_rate_info *out) const {
     uint8_t bw = htActive ? chBw : 0;
-    bool sgi = htActive && (bw == 2 ? (apVhtCap & 0x20) : bw == 1 ? (apHtCap & 0x40) : (apHtCap & 0x20));
+    const uint8_t txBwMax = bw >= 3 ? 3 : 2;      // O5.2a: the TX status BW field reaches 3 (160 MHz) only on a 160 MHz link
+    bool sgi = htActive && !sixActive && (bw == 3 ? (apVhtCap & 0x40) : bw == 2 ? (apVhtCap & 0x20) : bw == 1 ? (apHtCap & 0x40) : (apHtCap & 0x20));
     uint8_t maxMcs = 0;
-    if (vhtActive) {
+    uint16_t heMap = heActive ? mtk_he_map_and(apHeInfo.rx80, mtk_he_own_map(2)) : MTK_HE_MAP_NONE;
+    if (heActive && mtk_he_max_mcs(heMap) != 0xff) {
+        maxMcs = mtk_he_max_mcs(heMap);           // Z1b: the AP's HE RX map against ours (0-7, 0-9 or 0-11)
+    } else if (vhtActive) {
         uint8_t m = apVhtRx & 3;                  // the AP's 1-stream RX map: 0 = MCS 0-7, 1 = 0-8, 2 = 0-9
         maxMcs = m == 2 ? 9 : m == 1 ? 8 : 7;
         if (bw == 0 && maxMcs == 9) maxMcs = 8;   // VHT20 MCS 9 is not valid for one or two streams
@@ -1088,9 +1120,37 @@ void WTLWireless::rateInfo(mtk_rate_info *out) const {
     out->max_mcs = maxMcs;
     out->max_kbps = htActive ? phyKbps(maxMcs, nss, bw, sgi) : 54000;
     uint32_t r = txsLast[0] & 0x3fff, mode = (r >> 6) & 0xf, idx = r & 0x3f;
+    if (heActive) {                               // Z1b: HE link; the GI is not in the TX status, report 0.8 us
+        out->he_active = 1;
+        out->he_gi = 0;
+        out->max_kbps = mtk_he_kbps(maxMcs, nss, bw, 0);
+        uint8_t hm = 0, hn = 0;
+        if (txsRecords && mtk_he_txs_rate(txsLast[0], &hm, &hn)) {
+            uint8_t txBw = (uint8_t)((txsLast[0] >> 29) & 7);
+            if (txBw > txBwMax) txBw = txBwMax;
+            out->from_txs = 1;
+            out->phy = MTK_PHY_HE;
+            out->mcs = hm;
+            out->nss = hn > 2 ? 2 : hn;
+            out->bw_mhz = (uint16_t)(20u << txBw);
+            out->short_gi = 0;
+            out->tx_kbps = mtk_he_kbps(hm, out->nss, txBw, 0);
+            return;
+        }
+        if (!(txsRecords && mode <= 4)) {         // no TX status yet: the negotiated HE maximum
+            out->from_txs = 0;
+            out->phy = MTK_PHY_HE;
+            out->mcs = maxMcs;
+            out->nss = nss;
+            out->bw_mhz = (uint16_t)(20u << bw);
+            out->short_gi = 0;
+            out->tx_kbps = out->max_kbps;
+            return;
+        }                                         // a legacy / HT / VHT frame on the HE link: the paths below
+    }
     if (txsRecords && mode <= 4) {
         uint8_t txBw = (uint8_t)((txsLast[0] >> 29) & 7);
-        if (txBw > 2) txBw = 2;
+        if (txBw > txBwMax) txBw = txBwMax;
         out->from_txs = 1;
         out->bw_mhz = (uint16_t)(20u << txBw);
         out->short_gi = mode >= 2 && sgi;         // TXS carries no GI; the firmware uses short GI when both allow it
@@ -1140,27 +1200,47 @@ int WTLWireless::opGetRateInfo(void *core, mtk_rate_info *out) {
 int WTLWireless::opSetCountry(void *core, const char alpha2[2]) {
     WTLWireless *self = static_cast<WTLWireless *>(core);
     if (!alpha2) return -1;
-    char cc[3] = { alpha2[0], alpha2[1], 0 };
-    if ((cc[0] == 'X' && cc[1] == 'Z') || (cc[0] == '0' && cc[1] == '0')) { cc[0] = '0'; cc[1] = '0'; }
-    else if (cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z') return -1;
-    if (!memcmp(cc, self->countryWanted, 2)) return 0;
-    memcpy(self->countryWanted, cc, 3);
-    self->countryPending = true;
-    return 0;
+    int rc = mtk_reg_cs_set(&self->regCs, alpha2);   // M7 O1.2: XZ / 00 = world rules; queued, applied by countryService
+    self->countryDiag();
+    return rc;
 }
 
-// A new country goes to the firmware between scans and outside a join (domainStage sends three commands)
+// A new country goes to the firmware between scans and outside a join (domainStage sends three commands) and, since M7,
+// not while awdl0's data path is up (the native AWDL front end has its RX callback registered): deferred until it is down.
 void WTLWireless::countryService() {
-    if (!countryPending || fwDead) return;
-    if (joinState && !(linkUp && portOpen)) return;
-    if (scanStartedAt && !scanDone) return;
-    countryPending = false;
-    if (!memcmp(country, countryWanted, 2)) return;
-    memcpy(country, countryWanted, 3);
-    int rc = domainStage();
-    char t[64];
-    snprintf(t, sizeof(t), "country %s applied (rc %d)", country, rc);
-    step(t);
+    bool busy = (joinState && !(linkUp && portOpen)) || (scanStartedAt && !scanDone);
+    bool awdlUp = false;
+    uint32_t deferredBefore = regCs.deferred;
+    int d = mtk_reg_cs_service(&regCs, fwDead, busy, awdlUp, countryAwdlDefer);
+    if (d == MTK_REG_WAIT) return;
+    if (d == MTK_REG_DEFER_AWDL) {
+        if (regCs.deferred != deferredBefore) {
+            char t[64];
+            snprintf(t, sizeof(t), "country %c%c deferred while AWDL is up", regCs.want[0], regCs.want[1]);
+            step(t);
+            countryDiag();
+        }
+        return;
+    }
+    if (d == MTK_REG_APPLY) {
+        memcpy(country, regCs.cur, 2);
+        country[2] = 0;
+        int rc = domainStage();
+        char t[64];
+        snprintf(t, sizeof(t), "country %s applied (rc %d%s)", country, rc, awdlUp ? ", AWDL up" : "");
+        step(t);
+    }
+    countryDiag();
+}
+
+// MtkCountryDiag: want / in force, the table, sets, reloads, AWDL deferrals (episodes), settled (asked back while waiting)
+void WTLWireless::countryDiag() {
+    char t[160];
+    snprintf(t, sizeof(t), "want %c%c%s; cur %c%c (%s); sets %u applied %u deferred %u settled %u; awdl-defer %s",
+             regCs.want[0], regCs.want[1], regCs.pending ? (regCs.deferring ? " (deferred: AWDL up)" : " (pending)") : "",
+             regCs.cur[0], regCs.cur[1], regDb && mtk_reg_find(regCs.cur) >= 0 ? "regdb" : "legacy",
+             regCs.sets, regCs.applied, regCs.deferred, regCs.settled, countryAwdlDefer ? "on" : "off");
+    setProperty("MtkCountryDiag", t);
 }
 
 int WTLWireless::opGetMac(void *core, uint8_t out[6]) {
@@ -1193,7 +1273,7 @@ int WTLWireless::opResults(void *core, mtk_scan_result *out, uint32_t max, uint3
     *count = static_cast<WTLWireless *>(core)->coreResults(out, max);
     return 0;
 }
-int WTLWireless::opJoin(void *core, const mtk_join_params *p) { return static_cast<WTLWireless *>(core)->coreJoin(p); }
+int WTLWireless::opJoin(void *core, const mtk_join_params *p) { return static_cast<WTLWireless *>(core)->coreJoin(p, true); }
 int WTLWireless::opDisconnect(void *core) { return static_cast<WTLWireless *>(core)->coreDisconnect(); }
 int WTLWireless::opStatus(void *core, mtk_status *out) {
     if (!out) return -1;
@@ -1249,7 +1329,7 @@ int WTLWireless::txFrame(const uint8_t *eh, uint32_t len, mbuf_t m, const uint8_
     else memcpy(f + h + 8, bytes + 14, len - 14);
     bool mc = eh[0] & 1;
     uint8_t rate = mc ? RATE_IDX_OFDM12 : (dataRate ? dataRate : htActive ? 0 : RATE_IDX_OFDM24);
-    bool sample = !mc && (++txsSampleSeq & 63) == 0;
+    bool sample = !mc && mtk_txs_sample(++txsSampleSeq, txsSampleMask, txBaState == 2);   // M7 PMF C: mtktxsamp
     // TXD3 BCM stays clear: addr1 is the AP (mt7925_mac_write_txwi derives it from addr1), only the rate follows the DA
     txQueue(h + 8 + len - 14, LMAC_AC_BE, 2, qos ? 8 : 0, rate, false, sample, h, 0, protect);
     txPackets++;

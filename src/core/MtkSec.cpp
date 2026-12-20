@@ -28,18 +28,45 @@ void WTLWireless::secReset() {
     mtk_zero(pendingTk, sizeof(pendingTk));
     mtk_zero(pendingGtk, sizeof(pendingGtk));
     pendingGtkLen = pendingGtkId = 0;
+    // M7 O5.2c: PMF keys and SA Query state
+    igtkSet = pendingIgtkSet = curGtkSet = false;
+    mtk_zero(igtk, sizeof(igtk));
+    mtk_zero(pendingIgtk, sizeof(pendingIgtk));
+    mtk_zero(curGtk, sizeof(curGtk));
+    igtkIpn = pendingIgtkIpn = 0;
+    saqActive = saqSendPending = false;
+    saqReplyQ = {};
+    mtk_saq_ids_reset(&saqIds);
     eapolSlot = -1;
     eapolQHead = eapolQTail = 0;
+    mtk_zero(eapolQ, sizeof(eapolQ));           // R1 M3: queued EAPOL frames carry the wrapped GTK / IGTK
+}
+
+// R1 M3: every secret the core holds, for stop() and the shutdown / restart quiesce
+void WTLWireless::wipeSecrets() {
+    secReset();
+    mtk_zero(wantPmk, sizeof(wantPmk));
+    mtk_zero(wantSaePw, sizeof(wantSaePw));
+    wantSaePwLen = 0;
+    saeWipe();
+    mtk_zero(autoNets, sizeof(autoNets));
 }
 
 // Associated to a WPA2-PSK network: arm the supplicant with the PMK, our RSN element (the one in the association
 // request) and the AP's (its beacon's, for the message 3 check). The EAPOL queue is left alone: message 1 may
 // already be waiting in it.
 void WTLWireless::secStart() {
-    mtk_supp_ops ops = {this, &WTLWireless::secSendEapol, &WTLWireless::secInstallPtk, &WTLWireless::secInstallGtk, &WTLWireless::secRandom};
-    uint8_t own[64];
-    size_t ownLen = mtk_rsn_ie_psk(own, tgtGroup);
-    mtk_supp_init(&supp, &ops, wantPmk, tgtBssid, mac, own, ownLen, tgtRsnIe, tgtRsnIeLen);
+    mtk_supp_ops ops = {this, &WTLWireless::secSendEapol, &WTLWireless::secInstallPtk, &WTLWireless::secInstallGtk,
+                        &WTLWireless::secRandom, &WTLWireless::secInstallIgtk};
+    uint8_t own[96];
+    size_t ownLen = ownRsnIe(own);              // the RSN element (and RSNX) of our association request, for message 2
+    ownLen += ownRsnxe(own + ownLen);
+    // M7 O5.2c: an SAE join takes the PMK the SAE exchange produced, AKM 8 (KDF-SHA256 PTK, AES-CMAC MIC) and PMF.
+    // R1 H2: the beacon's RSNXE goes to the supplicant for PSK too (AKM 2 keeps descriptor version 2, no PMF); its message 3
+    // check is lenient for PSK (mtk_supp_rsnxe_ok), so a transition AP that leaves the RSNXE out for PSK stations still works.
+    mtk_supp_init(&supp, &ops, tgtAkm == 8 ? saePmk : wantPmk, tgtBssid, mac, own, ownLen, tgtRsnIe, tgtRsnIeLen);
+    mtk_supp_set_akm(&supp, tgtAkm, tgtAkm == 8 && tgtMfp, tgtRsnxeLen ? tgtRsnxe : nullptr, tgtRsnxeLen);
+    mtk_zero(own, sizeof(own));
     suppActive = true;
     ptkInstalled = false;
     portOpen = false;
@@ -73,6 +100,8 @@ void WTLWireless::secService() {
         eapolQTail = (uint8_t)((eapolQTail + 1) % 4);
         int r = mtk_supp_rx(&supp, e.f, e.len);
         mtk_zero(e.f, e.len);
+        if (r == MTK_SUPP_OK_DONE) secTransitionDisable();          // R1 H6
+        if (r == MTK_SUPP_OK_DONE || r == MTK_SUPP_ERR_IE) wpa3Publish();   // R1 H2: what message 3's RSNXE was
         if (r == MTK_SUPP_ERR_IE) {
             // the RSN element in message 3 is not the beacon's: a downgrade attempt or a misconfigured AP
             joinTeardown(17);                           // reason 17: information element differs
@@ -87,7 +116,17 @@ void WTLWireless::secService() {
     if (pendingTkSet || pendingGtkSet) {
         if (!secInstallService()) return;
     }
-    if (joinState == 4 && ptkInstalled && supp.state == MTK_SUPP_DONE && !pendingTkSet && !pendingGtkSet) joinUp();
+    if (pendingIgtkSet && !pendingTkSet && !pendingGtkSet) {        // M7 O5.2c: after the GTK it belongs to
+        igtkSet = true;
+        memcpy(igtk, pendingIgtk, 16);
+        igtkId = pendingIgtkId;
+        igtkIpn = pendingIgtkIpn;
+        mtk_zero(pendingIgtk, sizeof(pendingIgtk));
+        pendingIgtkSet = false;
+        igtkFwRc = staKeyBip(true);         // best effort: broadcast deauth / disassoc are checked in software anyway
+        setNum("MtkSaeIgtkFw", (uint32_t)igtkFwRc);
+    }
+    if (joinState == 4 && ptkInstalled && supp.state == MTK_SUPP_DONE && !pendingTkSet && !pendingGtkSet && !pendingIgtkSet) joinUp();
 }
 
 // Install the pending keys once the last EAPOL frame we sent (message 4, or a protected message 4 on a PTK
@@ -111,6 +150,7 @@ bool WTLWireless::secInstallService() {
         pendingTkSet = false;
         if (rk) { secInstallFails++; joinFail(MTK_JOIN_KEY_INSTALL); return false; }
         for (int i = 0; i < 8; i++) rxPn[i] = 0;                 // new pairwise key: replay counters restart
+        rxPnMgmt = 0;                                             // R1 M1: and the one of protected management frames
         ptkInstalled = true;
         secInstalls++;
     }
@@ -118,6 +158,8 @@ bool WTLWireless::secInstallService() {
         int rg = staKey(false, pendingGtkId, pendingGtk, pendingGtkLen, true);
         setNum("MtkW2GtkInstall", (uint32_t)rg);
         gtkId = pendingGtkId;
+        curGtkSet = pendingGtkLen == 16;        // M7 O5.2c: the firmware takes the IGTK together with the CCMP GTK
+        if (curGtkSet) memcpy(curGtk, pendingGtk, 16);
         mtk_zero(pendingGtk, sizeof(pendingGtk));
         pendingGtkSet = false;
         if (rg) { secInstallFails++; joinFail(MTK_JOIN_KEY_INSTALL); return false; }
@@ -125,6 +167,7 @@ bool WTLWireless::secInstallService() {
         for (int i = 5; i >= 0; i--) rsc = rsc << 8 | pendingGtkRsc[i];
         for (int i = 8; i < 16; i++) rxPn[i] = rsc;
         secInstalls++;
+        if (igtkSet && !pendingIgtkSet) igtkFwRc = staKeyBip(true);   // a group rekey without a new IGTK: renew the pair
     }
     return true;
 }
@@ -194,4 +237,38 @@ int WTLWireless::secInstallGtk(void *ctx, int keyid, const uint8_t *gtk, size_t 
 
 void WTLWireless::secRandom(void *, uint8_t *buf, size_t n) {
     read_random(buf, (u_int)n);
+}
+
+// M7 O5.2c: the IGTK from message 3 or a group message 1 (only when PMF was negotiated). Stashed like the GTK; the tick
+// takes it over once the GTK is in (secService). The IPN is the replay floor for BIP.
+int WTLWireless::secInstallIgtk(void *ctx, int keyid, const uint8_t key[16], const uint8_t ipn[6]) {
+    WTLWireless *self = static_cast<WTLWireless *>(ctx);
+    memcpy(self->pendingIgtk, key, 16);
+    self->pendingIgtkId = (uint8_t)keyid;
+    uint64_t v = 0;
+    for (int i = 5; i >= 0; i--) v = v << 8 | ipn[i];
+    self->pendingIgtkIpn = v;
+    self->pendingIgtkSet = true;
+    return 0;
+}
+
+// R1 H6: the AP said "transition disable" (WPA3-Personal bit) in a verified message 3. WCL never sees message 3 (the 4-way
+// runs in the core), so the core keeps it: no PSK fallback and no PBKDF2 PMK for this request any more, and later SAE
+// requests for the same SSID are WPA3-only too (coreJoin, until the driver restarts). Only with mtksae=1 on an SAE request:
+// with mtksae=0 we could not reach the network any other way than PSK.
+void WTLWireless::secTransitionDisable() {
+    if (!supp.td_bits) return;
+    tdSeen++;
+    if (!mtk_td_disables_psk(supp.td_bits, saeArg, wantSae)) { wpa3Publish(); return; }
+    if (!wantSaeNoPsk) tdApplied++;
+    wantSaeNoPsk = true;
+    wantHasPmk = false;
+    mtk_zero(wantPmk, sizeof(wantPmk));
+    memcpy(tdSsid, wantSsid, sizeof(tdSsid));
+    tdSsidLen = wantSsidLen;
+    step("W5 transition disable from the AP: WPA3-SAE only for this network");
+}
+
+bool WTLWireless::tdFor(const uint8_t *ssid, uint8_t len) const {
+    return tdSsidLen && len == tdSsidLen && !memcmp(ssid, tdSsid, len);
 }

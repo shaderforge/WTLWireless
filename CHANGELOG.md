@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased: diagnostics privacy (M7 O8)
+
+- Registry properties and trace lines no longer carry full MAC addresses or SSIDs by default (`src/core/MtkPriv.h`). A MAC
+  shows its last two bytes (`**:**:**:**:ab:cd`), an SSID its length and a 16 bit hash (`[8:a1b2]`). Affected:
+  `MtkNativeTrace` / `MtkNativeTraceTail` / `MtkNativeLast`, `MtkMacAddr`, `MtkAwdlSyncMaster`, `MtkAwdlLastAct`, `MtkScan`,
+  `MtkTargetSsid`, the `MtkState` join steps. `MtkEvDump*` keeps only event type and size. Boot-arg `mtkdbgmac=1` restores the
+  full text. Counters, states and the AWDL measurement scripts are unaffected.
+- `docs/awdl-testlog.md`: the peer addresses of the 2026-12-04 runs are shortened as well.
+
 ## 0.15.5 (2026-11-26): 5.9 GHz power limits, firmware command status
 
 Two small changes in the core, both taken from what mt76 changed in November 2026. The Wi-Fi menu part and the Bluetooth

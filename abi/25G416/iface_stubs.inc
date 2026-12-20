@@ -224,16 +224,13 @@ IOReturn WTLWirelessNativeIf::getBTCOEX_PROFILE(apple80211_btcoex_profile* a1) {
 IOReturn WTLWirelessNativeIf::getBTCOEX_PROFILE_ACTIVE(apple80211_btcoex_profile_active_data* a1) { nativeCall(ctl, 'S', 498); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::getTRAP_INFO(apple80211_trap_info_data* a1) { nativeCall(ctl, 'S', 499); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::getTHERMAL_INDEX(apple80211_thermal_index_t* a1) { nativeCall(ctl, 'S', 500); return kIOReturnUnsupported; }
-IOReturn WTLWirelessNativeIf::getMAX_NSS_FOR_AP(apple80211_btcoex_max_nss_for_ap_data* a1) { nativeCall(ctl, 'S', 501); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::getBTCOEX_2G_CHAIN_DISABLE(apple80211_btcoex_2g_chain_disable* a1) { nativeCall(ctl, 'S', 502); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::getPOWER_BUDGET(apple80211_power_budget_t* a1) { nativeCall(ctl, 'S', 503); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::getOFFLOAD_TCPKA_ENABLE(apple80211_offload_tcpka_enable_t* a1) { nativeCall(ctl, 'S', 504); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::getRANGING_CAPS(apple80211_ranging_capabilities_t* a1) { nativeCall(ctl, 'S', 505); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::getLQM_CONFIG(apple80211_lqm_config_t* a1) { nativeCall(ctl, 'S', 506); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::getTRAP_CRASHTRACER_MINI_DUMP(apple80211_trap_mini_dump_data* a1) { nativeCall(ctl, 'S', 507); return kIOReturnUnsupported; }
-IOReturn WTLWirelessNativeIf::getBEACON_INFO(apple80211_beacon_info_t* a1) { nativeCall(ctl, 'S', 508); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::getCHIP_POWER_RANGE(apple80211_chip_power_limit* a1) { nativeCall(ctl, 'S', 509); return kIOReturnUnsupported; }
-IOReturn WTLWirelessNativeIf::getNSS(apple80211_nss_data* a1) { nativeCall(ctl, 'S', 510); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::getCHIP_DIAGS(appl80211_chip_diags_data* a1) { nativeCall(ctl, 'S', 512); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::getHP2P_CTRL(apple80211_hp2p_ctrl* a1) { nativeCall(ctl, 'S', 513); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::getBSS_BLACKLIST(bss_blacklist* a1) { nativeCall(ctl, 'S', 514); return kIOReturnUnsupported; }
@@ -249,7 +246,6 @@ IOReturn WTLWirelessNativeIf::getSENSING_DATA(apple80211_sensing_data_t* a1) { n
 IOReturn WTLWirelessNativeIf::getWCL_FW_HOT_CHANNELS(apple80211_fw_hot_channels* a1) { nativeCall(ctl, 'S', 524); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::getWCL_GET_TX_BLANKING_STATUS(uint32_t* a1) { nativeCall(ctl, 'S', 528); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::getHE_COUNTERS(apple80211_he_counters_ctl* a1) { nativeCall(ctl, 'S', 529); return kIOReturnUnsupported; }
-IOReturn WTLWirelessNativeIf::getWCL_CHANNELS_INFO(apple80211ChannelInfo* a1) { nativeCall(ctl, 'S', 530); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::getRSN_XE(apple80211_rsn_xe_data* a1) { nativeCall(ctl, 'S', 531); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::getSIB_COEX_STATUS(apple80211_sib_coex_status* a1) { nativeCall(ctl, 'S', 532); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::getWCL_LOW_LATENCY_INFO_STATS(apple80211_wcl_low_latency_stats* a1) { nativeCall(ctl, 'S', 534); return kIOReturnUnsupported; }
@@ -317,7 +313,6 @@ IOReturn WTLWirelessNativeIf::setWCL_REAL_TIME_MODE(apple80211_wcl_real_time_mod
 IOReturn WTLWirelessNativeIf::setVOICE_IND_STATE(apple80211_voice_ind_state* a1) { nativeCall(ctl, 'S', 608); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::setRSN_XE(apple80211_rsn_xe_data* a1) { nativeCall(ctl, 'S', 609); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::setMWS_ACCESSORY_POWER_LIMIT_WIFI_ENH(apple80211_mws_accessory_power_limit* a1) { nativeCall(ctl, 'S', 610); return kIOReturnUnsupported; }
-IOReturn WTLWirelessNativeIf::setWCL_ULOFDMA_STATE(apple80211_wcl_ulofdma_state* a1) { nativeCall(ctl, 'S', 611); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::setWCL_ACTION_FRAME(apple80211_wcl_action_frame* a1) { nativeCall(ctl, 'S', 612); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::setGAS_ABORT(void* a1) { nativeCall(ctl, 'S', 613); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::setDHCP_RENEWAL_DATA(apple80211_dhcp_renewal_data* a1) { nativeCall(ctl, 'S', 615); return kIOReturnUnsupported; }

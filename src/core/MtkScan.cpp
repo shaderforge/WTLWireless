@@ -16,6 +16,7 @@
 // element (mtk_rsn_parse in MtkSupp.c). The connection manager in MtkJoin.cpp picks from that cache.
 
 #include "WTLWireless.hpp"
+#include "MtkWipe.h"
 
 namespace {
 constexpr uint32_t MCU_UNI_TXD_LEN = 48;   // struct mt76_connac2_mcu_uni_txd
@@ -40,18 +41,8 @@ inline uint16_t le16(const uint8_t *p) { return (uint16_t)(p[1] << 8 | p[0]); }
 inline void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 inline void put32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
 
-const uint8_t kCh2[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
-const uint8_t kCh5[] = { 36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
-                         149, 153, 157, 161, 165 };
-inline bool isDfs(uint8_t ch) { return ch >= 52 && ch <= 144; }
-// FCC countries keep the US set. Elsewhere the core adds 12-13 and makes 149-165 passive: listening is legal
-// everywhere, and an AP heard there lets the firmware transmit (mt76 beacon hint), so no table can make it louder.
-const uint8_t kCh2Extra[] = { 12, 13 };
-bool fccCountry(const char *cc) {
-    static const char *const fcc[] = { "US", "CA", "PR", "GU", "VI", "AS", "MP", "UM" };
-    for (const char *f : fcc) if (cc[0] == f[0] && cc[1] == f[1]) return true;
-    return false;
-}
+// M7 O1.2: the channels of a country come from MtkReg.h (wireless-regdb, the old table as fallback / mtkregdb=0)
+static_assert(CHAN_NO_IR == MTK_REG_F_NO_IR && CHAN_RADAR == MTK_REG_F_RADAR, "cfg80211 channel flags");
 
 // mt7925_queue_rx_skb (mt7925/mac.c): RXD0 PKT_TYPE bits 31:27, PKT_FLAG bits 19:16, SW_PKT_TYPE bits 31:16.
 // A frame is PKT_TYPE_NORMAL (2), or SW_PKT_TYPE FRAME (0x3801 under mask 0x380F), or RX_EVENT (7) with
@@ -87,6 +78,7 @@ inline bool isBeaconAt(const uint8_t *p, uint32_t len, uint32_t o) {
 int WTLWireless::uniCmd(uint8_t cid, const void *payload, uint32_t plen, bool query, uint8_t *ev, uint32_t evMax, uint32_t *evLen) {
     static uint8_t msg[2048];
     if (evLen) *evLen = 0;
+    uniCmdLastStatus = 0;
     if (inDispatch) { uniCmdInDispatch++; return -13; }
     if (fwDead) { uniCmdFails++; return -14; }
     if (MCU_UNI_TXD_LEN + plen > sizeof(msg)) return -10;
@@ -105,7 +97,7 @@ int WTLWireless::uniCmd(uint8_t cid, const void *payload, uint32_t plen, bool qu
     msg[43] = opt;
     memcpy(msg + MCU_UNI_TXD_LEN, payload, plen);
     int sent = txSend(txMcu, msg, total);
-    bzero(msg + MCU_UNI_TXD_LEN, plen);                               // key material does not stay in the static buffer
+    mtk_wipe(msg + MCU_UNI_TXD_LEN, plen);                            // key material does not stay in the static buffer (R1 M3)
     if (sent < 0) { uniCmdFails++; return -11; }
 
     for (int t = 0; t < 3000; t++) {
@@ -127,6 +119,7 @@ int WTLWireless::uniCmd(uint8_t cid, const void *payload, uint32_t plen, bool qu
             if (p[44] != cid) uniCmdStatusOdd++;
             else {
                 uniCmdStatusSeen++;
+                uniCmdLastStatus = st;
                 if (st) {
                     uniCmdRefusedCid = cid;
                     uniCmdRefusedStatus = st;
@@ -159,6 +152,12 @@ void WTLWireless::noteEvent(const uint8_t *p, uint32_t len) {
     }
     if (evDumps < 4 && p[36] != 0x01) {       // 0x01 = command results, already counted
         char key[24], hex[3 * 64 + 1];
+        if (!dbgMac) {                          // M7 O8: the bytes may hold addresses; only the event type and size without mtkdbgmac=1
+            snprintf(hex, sizeof(hex), "redacted (mtkdbgmac=1 shows it) len %u type %02x", (unsigned)len, p[36]);
+            snprintf(key, sizeof(key), "MtkEvDump%u", evDumps++);
+            setProperty(key, hex);
+            return;
+        }
         uint32_t n = len < 64 ? len : 64, k = 0;
         for (uint32_t i = 0; i < n; i++) k += snprintf(hex + k, sizeof(hex) - k, "%02x", p[i]);
         snprintf(key, sizeof(key), "MtkEvDump%u", evDumps++);
@@ -246,6 +245,8 @@ uint32_t WTLWireless::rxFrameOffset(uint32_t rxd1, uint32_t rxd2) {
 }
 
 // RSSI in dBm from the P-RXV group (word 3 bits 7:0 = RCPI of chain 0, to_rssi: (rcpi - 220) / 2), or -127
+uint32_t WTLWireless::lastRcpiWord = 0;
+
 int8_t WTLWireless::rxRssi(const uint8_t *p, uint32_t len, uint32_t rxd1) {
     if (!(rxd1 & (1u << 18))) return -127;
     uint32_t off = 32;
@@ -253,8 +254,15 @@ int8_t WTLWireless::rxRssi(const uint8_t *p, uint32_t len, uint32_t rxd1) {
     if (rxd1 & (1u << 16)) off += 16;
     if (rxd1 & (1u << 17)) off += 16;
     if (off + 16 > len) return -127;
-    uint32_t rcpi = le32(p + off + 12) & 0xff;
-    if (rcpi == 0 || rcpi == 0xff) return -127;
+    // word 3: RCPI0..3 in bytes 0..3; like mt76 take the strongest valid chain (chain 0 alone read ~25 dB low for
+    // the iPhone next to the PC: -70 vs -43 the other way, macOS then refused it as "outside bubble")
+    uint32_t w = le32(p + off + 12), rcpi = 0;
+    for (uint32_t c = 0; c < 4; c++) {
+        uint32_t r = (w >> (8 * c)) & 0xff;
+        if (r != 0 && r != 0xff && r > rcpi) rcpi = r;
+    }
+    lastRcpiWord = w;
+    if (rcpi == 0) return -127;
     int v = ((int)rcpi - 220) / 2;
     if (v < -127) v = -127;
     if (v > 0) v = 0;
@@ -273,41 +281,72 @@ void WTLWireless::mtkParseFrame(const uint8_t *p, uint32_t len) {
             if (isBeaconAt(p, len, off)) { found = true; break; }
         if (!found) { rxOther++; return; }
     }
-    bssNoteFrame(p + off, len - off, rxRssi(p, len, rxd1));
+    // M7 6G: RXD3 CH_FREQ (bits 15:8) as a band hint for beacons without a 6 GHz Operation Information (MtkSixG.h)
+    bssNoteFrame(p + off, len - off, rxRssi(p, len, rxd1), sixArg ? p[13] : 0);
 }
 
 // An 802.11 beacon / probe response (f = frame control): SSID and channel from its elements, then the cache
-void WTLWireless::bssNoteFrame(const uint8_t *f, uint32_t flen, int8_t rssi) {
+void WTLWireless::bssNoteFrame(const uint8_t *f, uint32_t flen, int8_t rssi, uint8_t rxCh) {
     if (flen < 36) return;
     const uint8_t *ie = f + 36, *end = f + flen;
     char ssid[33] = {};
-    uint8_t ssidLen = 0, ch = 0;
+    uint8_t ssidLen = 0, ch = 0, band = MTK_SIXB_2G;
     while (ie + 2 <= end && ie + 2 + ie[1] <= end) {
         if (ie[0] == 0 && ie[1] <= 32) { memcpy(ssid, ie + 2, ie[1]); ssidLen = ie[1]; ssid[ie[1]] = 0; }
         else if (ie[0] == 3 && ie[1] >= 1) ch = ie[2];
         else if (ie[0] == 61 && ie[1] >= 1 && !ch) ch = ie[2];
         ie += 2 + ie[1];
     }
+    band = ch > 14 ? MTK_SIXB_5G : MTK_SIXB_2G;
+    if (sixArg) {
+        // M7 6G: a 6 GHz beacon has neither DS nor HT Operation; its channel is in the HE Operation's 6 GHz info
+        uint8_t b6 = band, c6 = ch;
+        if (mtk_six_frame_band(f + 36, flen - 36, rxCh, &b6, &c6)) {
+            if (b6 == MTK_SIXB_6G && !ch) {
+                if (!sixHw()) { sixBeaconsDropped++; return; }
+                uint8_t op[5];
+                if (!mtk_six_find_op(f + 36, flen - 36, op)) sixRxHint++;
+                band = b6; ch = c6;
+                sixBeacons++;
+            } else if (rxCh > 180 && b6 != MTK_SIXB_6G) {
+                sixRxHintOdd++;                                      // RXD says 6 GHz, the elements say otherwise
+            }
+        }
+        if (sixOpt & MTK_6G_OPT_RNR) {                               // co-located 6 GHz APs of a 2.4 / 5 GHz AP
+            mtk_rnr_ap r[4];
+            uint32_t k = mtk_rnr_6g(f + 36, flen - 36, r, 4);
+            for (uint32_t i = 0; i < k; i++) {
+                sixRnrSeen++;
+                bool dup = false;
+                for (uint8_t j = 0; j < sixRnrN; j++)
+                    if (sixRnr[j].ch == r[i].ch && sixRnr[j].has_bssid == r[i].has_bssid &&
+                        (!r[i].has_bssid || !memcmp(sixRnr[j].bssid, r[i].bssid, 6))) { dup = true; break; }
+                if (!dup && sixInDomain(r[i].ch))
+                    sixRnr[sixRnrN < 10 ? sixRnrN++ : (uint8_t)(sixRnrSeen % 10)] = r[i];
+            }
+        }
+    }
     rxBeacons++;
-    bssNote(f, flen, ssid, ssidLen, ch, rssi);
+    bssNote(f, flen, ssid, ssidLen, ch, rssi, band);
     for (int i = 0; i < nBss; i++)
         if (!memcmp(bss[i].bssid, f + 16, 6)) { bss[i].probe = (f[0] & 0xf0) == 0x50; break; }
 }
 
-// The primary 20 MHz channels of the domain the firmware scans (kCh2 + kCh5): what the native front end reports as
+// The primary 20 MHz channels of the domain the firmware scans (MtkReg.h): what the native front end reports as
 // supported channels. Any thread: the arrays are constants.
 uint32_t WTLWireless::coreChannels(uint8_t *list, uint32_t max) {
-    uint8_t ch[sizeof(kCh2) + sizeof(kCh2Extra) + sizeof(kCh5)];
+    uint8_t ch[MTK_REG_MAX_CH];
     uint32_t n2, n = domainChannels(ch, nullptr, &n2);
     if (n > max) n = max;
     memcpy(list, ch, n);
     return n;
 }
 
-// The same list with band and flags (ops v6). No 6 GHz entries: the core does not scan or join there yet.
+// The same list with band and flags (ops v6). M7 6G: with mtk6g >= 1 the country's 6 GHz channels follow (flags as the
+// firmware has them: passive off PSC), so a caller with room for 64 still gets 2.4 / 5 GHz complete.
 uint32_t WTLWireless::coreChannels2(mtk_chan *list, uint32_t max) {
-    uint8_t ch[sizeof(kCh2) + sizeof(kCh2Extra) + sizeof(kCh5)];
-    uint32_t fl[sizeof(ch)], n2, n = domainChannels(ch, fl, &n2);
+    uint8_t ch[MTK_REG_MAX_CH];
+    uint32_t fl[MTK_REG_MAX_CH], n2, n = domainChannels(ch, fl, &n2);
     if (n > max) n = max;
     for (uint32_t i = 0; i < n; i++) {
         list[i].band = i < n2 ? MTK_CHAN_2G : MTK_CHAN_5G;
@@ -315,27 +354,26 @@ uint32_t WTLWireless::coreChannels2(mtk_chan *list, uint32_t max) {
         list[i].chan = list[i].center = ch[i];
         list[i].flags = (uint16_t)((fl[i] & CHAN_NO_IR ? MTK_CHAN_F_PASSIVE : 0) | (fl[i] & CHAN_RADAR ? MTK_CHAN_F_DFS : 0));
     }
-    return n;
-}
-
-// The channels of the current country: 2.4 GHz first (*n2 of them), flags (CHAN_*) per channel when asked
-uint32_t WTLWireless::domainChannels(uint8_t *ch, uint32_t *flags, uint32_t *n2) {
-    bool fcc = fccCountry(country);
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < sizeof(kCh2); i++, n++) { ch[n] = kCh2[i]; if (flags) flags[n] = 0; }
-    if (!fcc)
-        for (uint32_t i = 0; i < sizeof(kCh2Extra); i++, n++) { ch[n] = kCh2Extra[i]; if (flags) flags[n] = CHAN_NO_IR; }
-    *n2 = n;
-    for (uint32_t i = 0; i < sizeof(kCh5); i++, n++) {
-        ch[n] = kCh5[i];
-        if (flags) flags[n] = isDfs(kCh5[i]) ? CHAN_NO_IR | CHAN_RADAR : (!fcc && kCh5[i] >= 149) ? CHAN_NO_IR : 0;
+    uint8_t c6[MTK_REG6_MAX_CH];
+    uint32_t f6[MTK_REG6_MAX_CH], n6 = sixChannels(c6, f6);
+    for (uint32_t i = 0; i < n6 && n < max; i++, n++) {
+        list[n].band = MTK_CHAN_6G;
+        list[n].bw = MTK_BW_20;
+        list[n].chan = list[n].center = c6[i];
+        list[n].flags = (uint16_t)((f6[i] & CHAN_NO_IR ? MTK_CHAN_F_PASSIVE : 0) | (f6[i] & CHAN_RADAR ? MTK_CHAN_F_DFS : 0));
     }
     return n;
 }
 
+// The channels of the current country: 2.4 GHz first (*n2 of them), flags (CHAN_*) per channel when asked. ch / flags hold
+// MTK_REG_MAX_CH entries.
+uint32_t WTLWireless::domainChannels(uint8_t *ch, uint32_t *flags, uint32_t *n2) {
+    return mtk_reg_channels(country, regDb, ch, flags, n2, nullptr);
+}
+
 // Upsert one BSS by BSSID: the newest beacon's fixed fields and elements, its security, when it was last seen.
 // The oldest entry goes when the cache is full (never the one being joined).
-void WTLWireless::bssNote(const uint8_t *frame, uint32_t len, const char *ssid, uint8_t ssidLen, uint8_t ch, int8_t rssi) {
+void WTLWireless::bssNote(const uint8_t *frame, uint32_t len, const char *ssid, uint8_t ssidLen, uint8_t ch, int8_t rssi, uint8_t band) {
     if (len < 36) return;
     const uint8_t *bssid = frame + 16;
     int idx = -1;
@@ -365,21 +403,22 @@ void WTLWireless::bssNote(const uint8_t *frame, uint32_t len, const char *ssid, 
     MtkBss &b = bss[idx];
     memcpy(b.ssid, ssid, 33);
     b.ssidLen = ssidLen;
-    if (ch) b.ch = ch;
+    if (ch) { b.ch = ch; b.band = band; }
     if (rssi != -127) b.rssi = rssi;
     b.bcnInt = le16(frame + 32);
     b.cap = le16(frame + 34);
-    uint32_t n = len - 36;
-    if (n > sizeof(b.ie)) n = sizeof(b.ie);
-    memcpy(b.ie, frame + 36, n);
-    b.ieLen = (uint16_t)n;
+    // R3 K3: whole elements, the least useful dropped first when the frame does not fit (MtkSixG.h mtk_ie_fit)
+    b.ieLen = (uint16_t)mtk_ie_fit(frame + 36, len - 36, b.ie, (uint32_t)sizeof(b.ie));
     b.lastSeen = ticks;
     b.seenGen = bssGen;
     b.seen++;
     bssParseSec(b);
     b.flags &= (uint8_t)~(MTK_BSS_JOINABLE | MTK_BSS_CURRENT);
-    if (bssJoinable(b, false) || bssJoinable(b, true)) b.flags |= MTK_BSS_JOINABLE;
-    if (joinState && !memcmp(b.bssid, tgtBssid, 6)) b.flags |= MTK_BSS_CURRENT;
+    if (bssJoinable(b, false) || bssJoinable(b, true) || bssJoinable(b, true, true)) b.flags |= MTK_BSS_JOINABLE;
+    if (joinState && !memcmp(b.bssid, tgtBssid, 6)) {
+        b.flags |= MTK_BSS_CURRENT;
+        if (he160Arg || sixActive) he160NoteBeacon(b);   // M7 O5.2a / R3 H6: channel switch / width change of our AP (flag only)
+    }
 }
 
 // Security of a cached BSS from its RSN element (48), WPA vendor element (dd 00 50 f2 01) or Privacy bit
@@ -387,7 +426,11 @@ void WTLWireless::bssParseSec(MtkBss &b) {
     b.sec = (b.cap & 0x10) ? MTK_SEC_WEP : MTK_SEC_OPEN;
     b.akm = b.pairwise = b.group = 0;
     b.rsnCaps = 0;
+    b.akmTypes = 0;
+    b.gmgmt = b.rsnx = 0;
     b.flags &= (uint8_t)~(MTK_BSS_MFPC | MTK_BSS_MFPR);
+    for (const uint8_t *ie = b.ie, *end = b.ie + b.ieLen; ie + 2 <= end && ie + 2 + ie[1] <= end; ie += 2 + ie[1])
+        if (ie[0] == 244 && ie[1] >= 1) { b.rsnx = ie[2]; break; }       // RSNX: bit 5 SAE hash-to-element
     const uint8_t *wpa = nullptr;
     size_t wpaLen = 0;
     for (const uint8_t *ie = b.ie, *end = b.ie + b.ieLen; ie + 2 <= end && ie + 2 + ie[1] <= end; ie += 2 + ie[1]) {
@@ -399,6 +442,8 @@ void WTLWireless::bssParseSec(MtkBss &b) {
                 b.pairwise = r.pairwise;
                 b.group = r.group;
                 b.rsnCaps = r.caps;
+                b.akmTypes = r.akm_types;
+                b.gmgmt = r.gmgmt;
                 if (r.caps & MTK_RSN_CAP_MFPC) b.flags |= MTK_BSS_MFPC;
                 if (r.caps & MTK_RSN_CAP_MFPR) b.flags |= MTK_BSS_MFPR;
                 return;                                              // RSN wins over a WPA1 element
@@ -421,20 +466,31 @@ void WTLWireless::bssParseSec(MtkBss &b) {
 
 // What we can join: an open network without a key; with a PMK a WPA2 network that offers AKM PSK with pairwise
 // CCMP (EAPOL descriptor version 2) and a CCMP or TKIP group key, and does not require management frame protection
-bool WTLWireless::bssJoinable(const MtkBss &b, bool withKey) const {
+bool WTLWireless::bssJoinable(const MtkBss &b, bool withKey, bool wantSaeBss) const {
     if (!b.ssidLen) return false;
+    // M7 6G: WPA3-SAE + PMF only (MtkSixG.h mtk_six_join_check); mtk6g=1 or without the SAE hooks never
+    // R3 H4: 6 GHz needs an SAE request; decided by the request asked about (wantSaeBss), not by the last one (wantSae)
+    if (b.band == MTK_SIXB_6G) return withKey && wantSaeBss && sixJoinWhyFor(b, true) == MTK_6GW_OK;
     if (!withKey) return b.sec == MTK_SEC_OPEN;
-    if (b.sec != MTK_SEC_RSN) return false;
-    if (!(b.akm & MTK_AKM_PSK) || !(b.pairwise & MTK_CIPHER_CCMP)) return false;
-    if (b.group != 4 && b.group != 2) return false;
-    if (b.flags & MTK_BSS_MFPR) return false;
-    return true;
+    // M7 O5.2c (mtksae=1): SAE, also when the AP requires PMF. R1 K1: an SAE question gets an SAE answer only; it used to
+    // fall through to the PSK test, so a PSK-only BSS passed as "SAE joinable" and a WPA3-only join went PSK.
+    if (wantSaeBss) return bssSaeOk(b);
+    return mtk_bss_psk_ok(b.sec, b.akm, b.pairwise, b.group, b.flags) != 0;
+}
+
+// M7 O5.2c: a WPA3-Personal BSS we can join with SAE: mtksae=1, RSN with AKM 8, pairwise and group CCMP, group
+// management cipher BIP-CMAC-128 (or none given: the default), PMF capable or required. FT-SAE (9) and SAE-EXT-KEY (24)
+// alone are not enough.
+bool WTLWireless::bssSaeOk(const MtkBss &b) const {
+    // SAE without PMF is not allowed (WPA3 spec 2.3); the rules are in MtkWpa3Pol.h (host tested)
+    return saeArg && mtk_bss_sae_ok(b.sec, b.akmTypes, b.pairwise, b.group, b.gmgmt, b.flags);
 }
 
 // Higher is better: signal, 5 GHz preferred, something we can join preferred
 int WTLWireless::bssScore(const MtkBss &b) const {
     int s = b.rssi;
-    if (b.ch > 14) s += 10;
+    if (b.ch > 14 || b.band == MTK_SIXB_6G) s += 10;
+    if (b.band == MTK_SIXB_6G) s += 5;             // M7 6G: only reached when joinable (else -100 below)
     if (!(b.flags & MTK_BSS_JOINABLE)) s -= 100;
     return s;
 }
@@ -459,11 +515,10 @@ void WTLWireless::publishScan() {
     list[0] = 0;
     for (int i = 0; i < nBss && n + 64 < sizeof(list); i++) {
         const MtkBss &b = bss[i];
-        char ssid[33];
-        memcpy(ssid, b.ssid, 33);
-        for (int k = 0; ssid[k]; k++)
-            if (ssid[k] < 0x20 || ssid[k] > 0x7e || ssid[k] == ';' || ssid[k] == '/') ssid[k] = '?';
-        n += snprintf(list + n, sizeof(list) - n, "%s%s/%u/%d/%s%s", i ? "; " : "", b.ssidLen ? ssid : "(hidden)", b.ch,
+        char ssid[34];
+        mtk_priv_ssid(ssid, sizeof(ssid), b.ssid, b.ssidLen, dbgMac);      // M7 O8: length and hash unless mtkdbgmac=1
+        n += snprintf(list + n, sizeof(list) - n, "%s%s/%s%u/%d/%s%s", i ? "; " : "", b.ssidLen ? ssid : "(hidden)",
+                      b.band == MTK_SIXB_6G ? "6g" : "", b.ch,
                       b.rssi, secName[b.sec & 3], (b.flags & MTK_BSS_JOINABLE) ? "" : "!");
     }
     setProperty("MtkScan", list[0] ? list : "(no networks)");
@@ -526,16 +581,28 @@ int WTLWireless::hwInit(bool keepMac) {
             uint16_t tag = le16(q), tl = le16(q + 2);
             if (tl < 4 || q + tl > end) break;
             if (tag == 7 && tl >= 10 && !keepMac) { memcpy(mac, q + 4, 6); gotMac = true; }   // MT_NIC_CAP_MAC_ADDR
+            if (tag == MTK_HE_NIC_CAP_PHY && tl >= 4 + MTK_HE_NIC_CAP_PHY_HE + 1) {           // MT_NIC_CAP_PHY (Z1b: its "he")
+                fwHe = q[4 + MTK_HE_NIC_CAP_PHY_HE];
+                fwPhyCapLen = (uint8_t)(tl - 4 < sizeof(fwPhyCap) ? tl - 4 : sizeof(fwPhyCap));
+                memcpy(fwPhyCap, q + 4, fwPhyCapLen);
+            }
+            if (tag == MTK_NIC_CAP_6G && tl >= 5) fw6g = q[4];                                  // M7 6G: MT_NIC_CAP_6G
             q += tl;
         }
         setNum("MtkW4NicCapElements", n);
     }
+    if (sixArg) sixPublish("on, firmware capability read");
+    if (heArg) {
+        uint64_t abs = 0, ns = 0;                // Z1b2: when the firmware's HE answer was read (uptime ms), next to MtkNativeHeDiag
+        clock_get_uptime(&abs);
+        absolutetime_to_nanoseconds(abs, &ns);
+        setNum("MtkHeFwReadMs", ns / 1000000ull, 64);
+        heModePublish();
+    }
     if (keepMac) {
         // a reload keeps the address macOS may have set (I-058): the firmware gets it again in DEV_INFO below
     } else if (gotMac) {
-        char s[18];
-        snprintf(s, sizeof(s), "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-        setProperty("MtkMacAddr", s);
+        setProperty("MtkMacAddr", macStr(mac).s);
     } else {
         static const uint8_t fallback[6] = {0x02, 0x00, 0x79, 0x25, 0x00, 0x01};   // locally administered
         memcpy(mac, fallback, 6);
@@ -585,34 +652,50 @@ int WTLWireless::hwInit(bool keepMac) {
 
 // mt7925_regd_update order: CLC country tables, the channel domain (mt7925_mcu_set_channel_domain), the per-rate limits
 int WTLWireless::domainStage() {
-    static uint8_t dom[16 + 8 * 48];
+    static uint8_t dom[16 + 8 * (48 + MTK_REG6_MAX_CH)];
     bzero(dom, sizeof(dom));
-    uint8_t ch[48];
-    uint32_t fl[48], n2, n = domainChannels(ch, fl, &n2);
+    uint8_t ch[48 + MTK_REG6_MAX_CH];
+    uint32_t fl[48 + MTK_REG6_MAX_CH], n2, n = domainChannels(ch, fl, &n2);
+    // M7 6G: the 6 GHz channels after 5 GHz (n_6ch); mtk6g=0 or no 6 GHz rule: none, the message is what it was
+    uint32_t n6 = sixChannels(ch + n, fl + n);
+    n += n6;
     dom[0] = (uint8_t)country[0]; dom[1] = (uint8_t)country[1];
     dom[4] = 0; dom[5] = 3; dom[6] = 3;           // bw_2g 20/40, bw_5g/6g up to 160
     put16(dom + 8, 2);
     put16(dom + 10, (uint16_t)(8 + n * 8));
-    dom[12] = (uint8_t)n2; dom[13] = (uint8_t)(n - n2); dom[14] = 0;
+    dom[12] = (uint8_t)n2; dom[13] = (uint8_t)(n - n6 - n2); dom[14] = (uint8_t)n6;
     uint8_t *w = dom + 16;
     for (uint32_t i = 0; i < n; i++, w += 8) { put16(w, ch[i]); put32(w + 4, fl[i]); }
     powerStage(false);
     int rc = uniCmd(UNI_SET_DOMAIN_INFO, dom, (uint32_t)(w - dom), false, nullptr, 0, nullptr);
     setNum("MtkW4Domain", (uint32_t)rc);
     powerStage(true);
-    char t[48];
-    snprintf(t, sizeof(t), "%c%c, %u channels (%u at 2.4 GHz), rc %d", country[0], country[1], n, n2, rc);
+    char t[96];
+    snprintf(t, sizeof(t), "%c%c, %u channels (%u at 2.4 GHz), rc %d, %s", country[0], country[1], n - n6, n2, rc,
+             regDb && mtk_reg_find(country) >= 0 ? "regdb" : "legacy");   // M7 O1.2: which table
+    if (n6) snprintf(t + strlen(t), sizeof(t) - strlen(t), ", 6 GHz %u", n6);
     setProperty("MtkCountry", t);
+    if (sixArg) sixPublish(rc ? "domain refused" : "domain set");
     return rc;
 }
 
 // One firmware scan of every channel in the domain (mt7925_mcu_hw_scan): wildcard SSID, active where allowed.
 // Results arrive as beacons / probe responses on the data ring (bssNote), the end as event SCAN_DONE.
 int WTLWireless::scanStart() {
-    static uint8_t sc[4 + 20 + 368 + 16 + 136 + 12];
+    static uint8_t sc[4 + 20 + 368 + 16 * MTK_SCAN_RNR_MAX + 136 + 12 + 8 + 64];   // R3 K5: room for 10 RNR BSSIDs and the IEs
     bzero(sc, sizeof(sc));
     uint8_t ch[48];
     uint32_t n2, n = domainChannels(ch, nullptr, &n2);
+    // M7 6G: 6 GHz channels (band 3) after 5 GHz, PSC first when the 64-channel limit bites (MtkSixG.h). mtk6g=1: front-end /
+    // user scans only (the connection manager's background scans stay 2.4 / 5 GHz), mtk6g=2 or mtk6gopt 0x10: every scan.
+    uint8_t c6[MTK_REG6_MAX_CH], s6[MTK_REG6_MAX_CH];
+    uint32_t n6 = 0, npsc = 0;
+    if (sixHw() && (sixScanWanted || sixArg == MTK_6G_JOIN || (sixOpt & MTK_6G_OPT_EVERY_SCAN))) {
+        uint32_t k = sixChannels(c6, nullptr);
+        n6 = mtk_six_scan_pick(n, c6, k, s6, &npsc);
+    }
+    sixScanWanted = false;
+    sixScanNow = n6 != 0;
     uint8_t *w = sc;
     scanSeq = (uint8_t)((scanSeq % 0x7f) + 1);
     bssGen++;
@@ -628,20 +711,47 @@ int WTLWireless::scanStart() {
     put16(w, 10); put16(w + 2, 368);              // UNI_SCAN_SSID
     w[4] = 1;                                     // wildcard
     w += 368;
-    put16(w, 11); put16(w + 2, 16);               // UNI_SCAN_BSSID
-    memset(w + 4, 0xff, 6);
-    w += 16;
+    // UNI_SCAN_BSSID: the wildcard; with the RNR-guided scan (mtk6gopt 0x2) one per co-located 6 GHz AP instead
+    // (mt7925_mcu_hw_scan: match_ch, SSID indices MT7925_RNR_SCAN_MAX_BSSIDS, SCAN_FUNC_RNR_SCAN; R3 K5)
+    bool rnr = n6 && (sixOpt & MTK_6G_OPT_RNR) && sixRnrN;
+    if (rnr) {
+        for (uint8_t i = 0; i < sixRnrN && i < MTK_SCAN_RNR_MAX; i++)
+            w += mtk_scan_bssid_tlv(w, sixRnr[i].has_bssid ? sixRnr[i].bssid : nullptr, sixRnr[i].ch);
+        sc[4 + 6] |= 1u << 3;                     // SCAN_FUNC_RNR_SCAN
+    } else {
+        w += mtk_scan_bssid_tlv(w, nullptr, 0);
+    }
     put16(w, 12); put16(w + 2, 136);              // UNI_SCAN_CHANNEL
     w[4] = 4;                                     // specified channels
-    w[5] = (uint8_t)n;
+    w[5] = (uint8_t)(n + n6);
     for (uint32_t k = 0; k < n; k++) { w[8 + 2 * k] = k < n2 ? 1 : 2; w[9 + 2 * k] = ch[k]; }
+    for (uint32_t k = 0; k < n6; k++) { w[8 + 2 * (n + k)] = MTK_FW_BAND_6G; w[9 + 2 * (n + k)] = s6[k]; }
     w += 136;
     put16(w, 14); put16(w + 2, 12);               // UNI_SCAN_MISC
+    w += 12;
+    if (n6 && (sixOpt & MTK_6G_OPT_PROBE_IE)) {
+        // UNI_SCAN_IE (tag 13) for band 3, the last TLV (mt7925_mcu_build_scan_ie_tlv: {ies_len, band, pad, ies}, length 8 +
+        // ies_len, no padding on MT7925): what mac80211 puts in a 6 GHz probe request - rates, HE Capabilities, HE 6 GHz
+        // Band Capabilities (R3 K5; before: the HE 6 GHz element alone)
+        uint8_t *t = w;
+        uint32_t il = sixProbeIes(t + 8);
+        put16(t, 13); put16(t + 2, (uint16_t)(8 + il));
+        put16(t + 4, (uint16_t)il);
+        t[6] = MTK_FW_BAND_6G;
+        w += 8 + il;
+    }
+    uint32_t scLen = (uint32_t)(w - sc);
+    if (n6) {
+        sixScans++;
+        sixScanN = (uint8_t)n6;
+        sixScanPsc = (uint8_t)npsc;
+        sixPublish("scan with 6 GHz");
+    }
     scanDone = false;
     scanDoneAt = 0;
     scanStartedAt = ticks;
     cmLastScanAt = ticks;
-    int rc = uniCmd(UNI_SCAN_REQ, sc, sizeof(sc), false, nullptr, 0, nullptr);
+    int rc = uniCmd(UNI_SCAN_REQ, sc, scLen, false, nullptr, 0, nullptr);
     setNum("MtkW4ScanReq", (uint32_t)rc);
     if (rc) {
         scanFails++;
@@ -663,6 +773,7 @@ void WTLWireless::scanService() {
         scanRunning = false;
         scanFinishedAt = ticks;
         scanEverDone = true;
+        lastScanHad6g = sixScanNow;
         if (!firstScanDoneAt) firstScanDoneAt = ticks;
         if (!scanDoneAt) scanFails++;
         setNum("MtkW4ScanDone", scanDoneAt ? scanDoneAt - scanStartedAt : 0xffffffff);
@@ -677,3 +788,4 @@ void WTLWireless::scanService() {
         scanStart();
     }
 }
+

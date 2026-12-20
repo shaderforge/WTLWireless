@@ -16,6 +16,7 @@ ver() { $PB -c 'Print :CFBundleVersion' "src/$1/Info.plist"; }
 bid() { $PB -c 'Print :CFBundleIdentifier' "src/$1/Info.plist"; }
 
 V=$(ver core)
+BID=$(git -c safe.directory="*" rev-parse --short HEAD 2>/dev/null || echo unknown)$(git -c safe.directory="*" diff --quiet HEAD -- src 2>/dev/null || echo -dirty)
 for p in native bt; do
   [ "$(ver $p)" = "$V" ] || { echo "FAIL: src/$p is $(ver $p), the core is $V"; exit 1; }
 done
@@ -24,7 +25,9 @@ grep -q "MTK_NATIVE_VERSION \"$V\"" src/native/WTLWirelessNative.cpp || { echo "
 grep -q "\"MtkBtVersion\", \"$V\"" src/bt/WTLWirelessBt.cpp || { echo "FAIL: MtkBtVersion is not $V"; exit 1; }
 NEED=$($PB -c 'Print :OSBundleLibraries:org.watchthelight.WTLWireless' src/native/Info.plist)
 [ "$NEED" = "$V" ] || { echo "FAIL: the native part asks for core $NEED, this is $V"; exit 1; }
-ABI=${ABI:-$(sw_vers -buildVersion)}
+# the build the kernel collection belongs to: sw_vers reads the OS cryptex, which can lag behind the system volume
+# (2026-12-04: sw_vers 25G332, kern.osversion and BootKernelExtensions.kc 25G342)
+ABI=${ABI:-$(sysctl -n kern.osversion 2>/dev/null || sw_vers -buildVersion)}
 if [ ! -d "abi/$ABI" ]; then
   echo "FAIL: no ABI headers in abi/$ABI. Shipped: $(ls abi | tr '\n' ' ')"
   echo "  Build against one of them (ABI=<build> ./build.sh): the native part then loads only where its allow-list matches"
@@ -101,7 +104,7 @@ fi
 echo "=== native ($ABI, $GEN)"
 OBJS=""
 for s in MtkNativeTrace WTLWirelessNative WTLWirelessNativeIf WTLWirelessNativeReq; do
-  clang++ $CXXFLAGS $ABIDEF -Iabi/$ABI -Isrc/core -Isrc/native -c src/native/$s.cpp -o out/obj/native/$s.o
+  clang++ $CXXFLAGS $ABIDEF -DMTK_BUILD_ID="\"$BID\"" -Iabi/$ABI -Isrc/core -Isrc/native -c src/native/$s.cpp -o out/obj/native/$s.o
   OBJS="$OBJS out/obj/native/$s.o"
 done
 link native WTLWirelessNative $OBJS

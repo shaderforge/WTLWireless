@@ -252,7 +252,7 @@ static int ap_mic_ok(const uint8_t *kck, const uint8_t *f, size_t n) {
 static void test_handshake(void) {
     struct sim sim;
     struct mtk_supp s;
-    struct mtk_supp_ops ops = {&sim, cb_send, cb_ptk, cb_gtk, cb_rand};
+    struct mtk_supp_ops ops = {&sim, cb_send, cb_ptk, cb_gtk, cb_rand, NULL};
     uint8_t pmk[32], anonce[32], ptk[48], f[MTK_EAPOL_MAX], kd[128], gtk1[16], gtk2[16], rsc[8] = {5, 0, 0, 0, 0, 0, 0, 0};
     uint8_t ie[22];
     size_t n;

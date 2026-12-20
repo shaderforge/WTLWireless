@@ -17,6 +17,7 @@
 #include "IO80211InfraProtocol.h"
 #include "MtkCoreApi.h"
 #include "MtkAbiCompat.h"
+#include "MtkWclReady.h"
 #include "skywalk_min.h"
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -101,6 +102,8 @@ private:
     const mtk_core_ops_v4 *ops4 = nullptr;   // the same table as ops, with set_mac (version 4 of the core API)
     const mtk_core_ops_v5 *ops5 = nullptr;   // the same table again, with the rate details (version 5, core 0.12.1)
     const mtk_core_ops_v6 *ops6 = nullptr;   // and with chip facts and channel bands (version 6, core 0.13.0)
+    const mtk_core_ops_v7 *ops7 = nullptr;   // M7 6G: mtk_bss_info.band, get_sixg
+    uint32_t sixChInfoCalls = 0, sixJoinRefused = 0;
     bool linkChan(mtk_chan *c);
     bool rateInfo(mtk_rate_info *r);
     void *core = nullptr;
@@ -122,6 +125,7 @@ private:
     static const uint32_t kBssSnap = 128, kBeaconHeader = mtkabi::kBeaconHeaderMax, kScanTimeoutPolls = 2500;   // 25 s at the 10 ms poll
     void serviceScan();
     void deliverScanResults();
+    bool sixChannelsShown() const;          // M7 6G: 6 GHz channels / beacons go to the Family
     void postEvent(uint32_t code, void *data, unsigned long length);
     static IOReturn gatedScan(OSObject *owner, void *rc, void *, void *, void *);
     static IOReturn gatedSnapBss(OSObject *owner, void *count, void *, void *, void *);
@@ -141,18 +145,50 @@ private:
     uint32_t lqmTick = 0;
     bool tahoeEvents = mtkabi::kTahoeOnlyEventsDefault;   // post 0x27 / 0xaf (boot-arg mtknativelqm overrides)
     bool useCandidate = mtkabi::kTahoeOnlyEventsDefault;  // join the BSSID macOS picked (boot-arg mtknativecand overrides)
+    bool saeOn = false;                      // M7 O5.2c: boot-arg mtksae=1 (Tahoe only): WPA3-SAE joins (cipher 10, password)
     bool wclReadyEnabled = mtkabi::kWclReadyDefault;     // see MtkAbiCompat.h (boot-arg mtkwclready overrides)
     // post 0x37 + 0x31 from the next control poll. Set from setPOWER (controller, command gate) and taken in pollControl
     // (work queue timer): only through the __atomic builtins below.
     bool wclReadyPending = false;
-    uint32_t wclReadyPosts = 0;
+    bool wclReadyArgSet = false;               // boot-arg mtkwclready given: it wins over the Z1b2 default below
+    // Z1b3: how often 0x37 + 0x31 go out. 1 = on every request (start, each power-on; Sequoia default and mtkwclready=1),
+    // 2 = once per start and never while awdl0's data path is up (deferred until it is down; default with mtkhe=1),
+    // 3 = once per start, AWDL or not. Every post makes WCL run its whole firmware-loaded chain again (country, scan / roam /
+    // BG-scan / 11ax set-up), which Run 1 of Z1b2 suspects of breaking the AWDL slot sync.
+    uint8_t wclReadyMode = MTK_WCLR_MODE_EVERY;
+    uint32_t wclReadyPosts = 0, wclReadyRequests = 0, wclReadyDeferred = 0, wclReadyDropped = 0, wclReadyAwdlUpPosts = 0;
+    bool wclReadyDeferring = false;            // work queue only (pollControl)
+    // R3 H2 part 2 (mtkwclcc=1): a country change handed to the core re-runs WCL's chain once, so it reloads the channel info
+    bool wclCcEnabled = false;
+    bool wclCcPending = false;                 // __atomic builtins, like wclReadyPending
+    uint32_t wclCcPosts = 0, wclCcRequests = 0, wclCcDropped = 0;
+    bool wclCcDeferring = false;               // work queue only
     void postWclReady();
+    void serviceWclCountry();                  // pollControl: the R3 H2 reload
+    void serviceWclReady();                    // pollControl: post, defer or drop a pending request by wclReadyMode
 public:
-    void requestWclReady() { if (wclReadyEnabled) __atomic_store_n(&wclReadyPending, true, __ATOMIC_RELEASE); }   // controller: power on
+    void requestWclReady() {                   // controller: power on
+        if (!wclReadyEnabled) return;
+        __atomic_add_fetch(&wclReadyRequests, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&wclReadyPending, true, __ATOMIC_RELEASE);
+    }
+    void requestWclCountryReload() {           // controller: setCOUNTRY_CODE handed a new country to the core
+        if (!wclCcEnabled) return;
+        __atomic_add_fetch(&wclCcRequests, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&wclCcPending, true, __ATOMIC_RELEASE);
+    }
+    void wclCcCounts(uint32_t out[3]) const { out[0] = wclCcPosts; out[1] = __atomic_load_n(&wclCcRequests, __ATOMIC_RELAXED); out[2] = wclCcDropped; }
+    uint8_t wclReadyModeNow() const { return wclReadyEnabled ? wclReadyMode : 0; }
+    void wclReadyCounts(uint32_t out[5]) const {
+        out[0] = wclReadyPosts; out[1] = __atomic_load_n(&wclReadyRequests, __ATOMIC_RELAXED); out[2] = wclReadyDeferred;
+        out[3] = wclReadyDropped; out[4] = wclReadyAwdlUpPosts;
+    }
+    const char *enableWclReadyForHe();         // Z1b2: with 11ax announced, post 0x37 + 0x31 on Tahoe too (unless mtkwclready=0)
 private:
     int32_t lqReported = -3;               // last ifnet link quality given to setLQM; -3 = never
     void reportLinkQuality(int32_t lq);
     uint32_t assocTraced = 0, linkStatusTraced = 0, linkStateTraced = 0, bssInfoTraced = 0, extBssTraced = 0, miscTraced = 0;
+    uint32_t ulofdmaSets = 0;                  // Z1b: SET 0x1cd accepted (only reached with 11ax announced)
     struct mtk_status *statusBuf = nullptr;  // filled under the core gate by gatedStatus
     struct mtk_bss_info *curBss = nullptr;   // the associated BSS, looked up in the cache by gatedFindBss
     static const uint32_t kJoinTimeoutPolls = 3000;   // 30 s at the 10 ms poll

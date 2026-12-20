@@ -49,8 +49,34 @@ WTLWirelessNativeIf *WTLWirelessNativeIf::withController(WTLWirelessNative *cont
     i->setInterfaceRole(role);
     i->setInterfaceId(ifId);
     i->ctl = controller;
+    // R3 H2: also with mtk6g >= 1 and mtkhe off: WCL reads cap bit 94 and GET 0x1c1 only from its copy, which these events load
+    if (controller->chip().he || controller->sixConfigured())
+        controller->setProperty("MtkNativeWclReady", i->enableWclReadyForHe());
     if (!i->attach(controller)) { i->release(); return nullptr; }
     return i;
+}
+
+// Z1b2 (RE 25G332): macOS shows 11ax from WCLConfigManager::getPHY_MODE, which reads WCL's own copy of the card capabilities
+// (WCLDeviceConfiguration +0xc98, byte +0x15 bit 7). That copy is written only by WCLConfigManager::loadCardCapbilities, run
+// from fwLoadCompleteNotificationHandler, i.e. after the driver's 0x37 driver available + 0x31 interfaces reset complete
+// (WCLSystemStateManager::driverAvailableEventHandler 0xf8 bytes, resetInterfaceHandler u32 1 -> FW_LOADED). On Tahoe those
+// were off by default (kWclReadyDefault), so WCL never asked and kept zeros: bit 143 never reached it. With 11ax announced the
+// interface now posts them once the data path is up and after a power-on, as on Sequoia. The same handler also asks for 0x167
+// HW_ADDR (refused on Tahoe as before: WCL logs and keeps what it has) and 0x1c1 channel info (refused, kept), sets the
+// country code and lets the scan / net / roam / BG-scan / 11ax managers run their firmware-loaded steps.
+const char *WTLWirelessNativeIf::enableWclReadyForHe() {
+    if (wclReadyArgSet) {
+        if (!wclReadyEnabled) return "off (mtkwclready=0): WCL keeps no capability copy, macOS shows no 11ax";
+        return wclReadyMode == 2 ? "on, once, not while awdl0 is up (mtkwclready=2)"
+             : wclReadyMode == 3 ? "on, once (mtkwclready=3)" : "on, every request (mtkwclready=1)";
+    }
+    if (wclReadyEnabled) return "on, every request (default of this ABI)";
+    // Z1b3: Run 1 (mtkhe=1 mtkwclready=1) kept the 11ax display but lost the AWDL slot sync two minutes in; with 11ax as the
+    // only reason the events go out once, before awdl0's data path is up (or once it is down again).
+    wclReadyEnabled = true;
+    wclReadyMode = MTK_WCLR_MODE_GUARD;
+    __atomic_store_n(&wclReadyPending, true, __ATOMIC_RELEASE);
+    return "on, once, not while awdl0 is up (mtkhe=1 or mtk6g: WCL loads the card capabilities)";
 }
 
 bool WTLWirelessNativeIf::init() {
@@ -64,10 +90,20 @@ bool WTLWirelessNativeIf::init() {
     uint32_t v = tahoeEvents;
     if (PE_parse_boot_argn("mtknativelqm", &v, sizeof(v))) tahoeEvents = v != 0;
     v = wclReadyEnabled;
-    if (PE_parse_boot_argn("mtkwclready", &v, sizeof(v))) wclReadyEnabled = v != 0;
+    if (PE_parse_boot_argn("mtkwclready", &v, sizeof(v))) {
+        wclReadyEnabled = v != 0;
+        wclReadyMode = mtk_wclr_mode_from_arg(v);   // Z1b3: 1 every request, 2 once and not while awdl0 is up, 3 once
+        wclReadyArgSet = true;
+    }
+    v = 0;
+    if (PE_parse_boot_argn("mtkwclcc", &v, sizeof(v))) wclCcEnabled = v != 0;   // R3 H2 part 2, default off
     __atomic_store_n(&wclReadyPending, wclReadyEnabled, __ATOMIC_RELEASE);   // once after start, from the first control poll with the data path up
     v = useCandidate;
     if (PE_parse_boot_argn("mtknativecand", &v, sizeof(v))) useCandidate = v != 0;
+#if !defined(MTK_ABI_SEQUOIA)
+    v = 0;
+    if (PE_parse_boot_argn("mtksae", &v, sizeof(v))) saeOn = v == 1;   // M7 O5.2c, the 0x1ba layout is from 25G332
+#endif
     return lock != nullptr && bssSnap != nullptr && beaconMsg != nullptr;
 }
 
@@ -98,6 +134,7 @@ bool WTLWirelessNativeIf::startWithInfo(WTLWirelessNative *controller, IOSkywalk
     ops4 = controller->coreOps4();
     ops5 = controller->coreOps5();
     ops6 = controller->coreOps6();
+    ops7 = controller->coreOps7();
     core = controller->coreHandle();
     coreLoop = controller->coreLoop();
     if (coreLoop) coreLoop->retain();
@@ -356,7 +393,7 @@ void WTLWirelessNativeIf::followAddress() {
     followWait = 0;
     int rc = -2;
     if (coreLoop->runAction(gatedSetMac, this, m, &rc) != kIOReturnSuccess) rc = -2;
-    nativeTrace(ctl, "if:follow lladdr %02x:%02x:%02x:%02x:%02x:%02x -> %d", m[0], m[1], m[2], m[3], m[4], m[5], rc);
+    nativeTrace(ctl, "if:follow lladdr %s -> %d", nativeMac(m).s, rc);
     if (rc == 0) { memcpy(followedMac, m, 6); memcpy(curMac, m, 6); macFollows++; followTries = 0; }
     else { macFollowFails++; followTries++; }
     char s[80];
@@ -607,7 +644,7 @@ void WTLWirelessNativeIf::pollControl() {
     if (dirty && up) txSpace = true;     // frames refused while the link was down are asked for again
     IOLockUnlock(lock);
     // take the request only once the data path is up; a request made while it is down waits for the next poll
-    if (dpEnabled && __atomic_exchange_n(&wclReadyPending, false, __ATOMIC_ACQ_REL)) postWclReady();
+    if (dpEnabled) { serviceWclReady(); serviceWclCountry(); }
     if (dirty && ctl) {
         ctl->setLinkStatus(kIONetworkLinkValid | (up ? kIONetworkLinkActive : 0), up ? ctl->getSelectedMedium() : nullptr, up ? speed : 0);
 #if defined(MTK_ABI_SEQUOIA)

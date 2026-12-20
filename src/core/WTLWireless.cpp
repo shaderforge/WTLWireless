@@ -145,6 +145,44 @@ bool WTLWireless::start(IOService *provider) {
     uint32_t rxDropArg = 0;                     // AWDL phase 0 instrumentation, off unless the boot-arg says 1
     PE_parse_boot_argn("mtkrxdrop", &rxDropArg, sizeof(rxDropArg));
     rxDropOn = rxDropArg == 1;
+    // M7 O1.2 (MtkReg.h): channel domain from wireless-regdb (mtkregdb=0: the old table), country changes deferred while
+    // awdl0 is up (mtkcountryawdl=0: applied at once, as before)
+    mtk_reg_cs_init(&regCs, "US");
+    uint32_t regArg = 1;
+    if (PE_parse_boot_argn("mtkregdb", &regArg, sizeof(regArg))) regDb = regArg != 0;
+    regArg = 1;
+    countryDiag();
+    // M7 O5.2c: WPA3-Personal (SAE) and PMF, off unless the boot-arg says 1 (MtkWpa3.cpp)
+    uint32_t saeBootArg = 0;
+    if (PE_parse_boot_argn("mtksae", &saeBootArg, sizeof(saeBootArg))) saeArg = saeBootArg == 1;
+    wpa3Publish();
+    // M7 O8: full MAC addresses and SSIDs in the registry only on request (MtkPriv.h); read before anything publishes one
+    uint32_t dbgMacArg = 0;
+    if (PE_parse_boot_argn("mtkdbgmac", &dbgMacArg, sizeof(dbgMacArg))) dbgMac = dbgMacArg == 1;
+    // M7 PMF: block ack action frames protected while PMF is in force (MtkBa.cpp baTx); mtkbaprot=0 sends them unprotected as
+    // before (A/B test only: an AP drops those, no block ack session under WPA3)
+    uint32_t baProtArg = 1;
+    if (PE_parse_boot_argn("mtkbaprot", &baProtArg, sizeof(baProtArg))) baProtOn = baProtArg != 0;
+    // R1 M1: CCMP replay check of protected unicast management frames (own counter); mtkpmfpn=0 turns it off (A/B only)
+    uint32_t pmfPnArg = 1;
+    if (PE_parse_boot_argn("mtkpmfpn", &pmfPnArg, sizeof(pmfPnArg))) pmfPnOn = pmfPnArg != 0;
+    // M7 PMF part C: TX status sample interval of unicast data (default every 64th frame, each one leaves the A-MPDU)
+    uint32_t txsArg = 64;
+    if (PE_parse_boot_argn("mtktxsamp", &txsArg, sizeof(txsArg))) txsSampleMask = mtk_txs_mask(txsArg);
+    // Z1b: 802.11ax joins (MtkHe.h), off unless the boot-arg says 1 or 2; mtkhe24=1 adds 2.4 GHz
+    uint32_t heBootArg = 0;
+    if (PE_parse_boot_argn("mtkhe", &heBootArg, sizeof(heBootArg)) && (heBootArg == MTK_HE_ON || heBootArg == MTK_HE_INFRA_ONLY))
+        heArg = heBootArg;
+    uint32_t he24Arg = 0;
+    if (heArg && PE_parse_boot_argn("mtkhe24", &he24Arg, sizeof(he24Arg))) he24 = he24Arg == 1;
+    // M7 O5.2a: 160 MHz on 5 GHz for HE joins (MtkHe160.h), off unless the boot-arg says 1 (needs mtkhe=1 or 2 to matter)
+    uint32_t a160 = 0;
+    if (PE_parse_boot_argn("mtk160", &a160, sizeof(a160)) && a160 == 1) he160Arg = 1;
+    sixInit();                                  // M7 6G: mtk6g / mtk6gopt (MtkSixG.cpp)
+    // R3 (review R3-6g): mtkr3 bits bring back single pre-R3 firmware records / opt into alternatives (MtkSixG.h MTK_R3_*)
+    uint32_t r3 = 0;
+    if (PE_parse_boot_argn("mtkr3", &r3, sizeof(r3))) { r3Arg = r3 & 0x1ffu; setNum("MtkR3", r3Arg); }
+    if (he160Arg) setProperty("MtkHe160", heArg ? "on (mtk160=1), no join yet" : "on (mtk160=1) but mtkhe is off: no HE, no 160 MHz");
     // 0.10.0: which front end owns the data path. MtkFrontEnd "native" waits for WTLWirelessNative.kext (falls back to the
     // Ethernet front end if it declines or stays away); boot-arg mtkfe=native|ethernet overrides the plist
     if (OSString *feStr = OSDynamicCast(OSString, getProperty("MtkFrontEnd"))) feNativeWanted = feStr->isEqualTo("native");
@@ -306,9 +344,7 @@ void WTLWireless::stop(IOService *provider) {
         if (workLoop) workLoop->removeEventSource(timer);
         OSSafeReleaseNULL(timer);
     }
-    secReset();
-    mtk_zero(wantPmk, sizeof(wantPmk));
-    mtk_zero(autoNets, sizeof(autoNets));
+    wipeSecrets();
     // the front end (child) is stopped before its provider; its stop already removed the callbacks
     if (irqIndex >= 0) {
         pci->disableInterrupt(irqIndex);

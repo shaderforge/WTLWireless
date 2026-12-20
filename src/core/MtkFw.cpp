@@ -553,5 +553,6 @@ void WTLWireless::quiesce(const char *why) {
     bool idle = pollMsec(WFDMA0_GLO_CFG, GLO_TX_DMA_BUSY | GLO_RX_DMA_BUSY, 0, 100, 1);
     bool rst = wfsysReset();
     pci->setBusMasterEnable(false);                               // no DMA into host memory past this point
+    wipeSecrets();                                                // R1 M3: keys and passwords out of RAM before restart / power off
     IOLog("WTLWireless: quiesced for %s (drv_own %d, dma idle %d, wfsys reset %d)\n", why, drv, idle, rst);
 }

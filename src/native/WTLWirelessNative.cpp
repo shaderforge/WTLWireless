@@ -4,6 +4,9 @@
 // ga403wm-hackintosh kexts/itlmt7925Native/itlmt7925_wifi.cpp (BSD-3-Clause-Clear, Copyright (c) 2026 thanhnndev and
 // contributors); every offset was re-read in the 25G241 dump (the kcabi dump of 25G241) before use.
 #include "WTLWirelessNative.hpp"
+#ifndef MTK_BUILD_ID
+#define MTK_BUILD_ID "unknown"
+#endif
 #define MTK_NATIVE_VERSION "0.15.5"   // also Info.plist (build.sh checks they match)
 #include "WTLWirelessNativeIf.hpp"
 #include "MtkNativeAbi.hpp"
@@ -11,11 +14,14 @@
 #include "MtkAbiCompat.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/network/IONetworkMedium.h>
+#include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 
 #define super IO80211Controller
 OSDefineMetaClassAndStructors(WTLWirelessNative, IO80211Controller)
+
+extern "C" void mtkSymSendToBpfTapCtl(void) __asm__("__ZN23IO80211VirtualInterface12sendToBpfTapEP13IO80211BufferjPvm");
 
 namespace {
 const char kOwnerId[] = "org.watchthelight.WTLWireless.Native";
@@ -41,6 +47,11 @@ bool commandAllowed(int cmd) {
     case 0x170: case 0x22d:                                 // SET_MAC_ADDRESS (the private address, asked before every join; N-141 died here), DBRG_ENTROPY
     case 0x37: case 0x39: case 0xc3:                        // GUARD_INTERVAL, MCS, MCS_VHT (native #1: what Wi-Fi details show)
         return true;
+#if !defined(MTK_ABI_SEQUOIA)
+    // M7 O1.3: NSS (after every 0x27 LQM update), MAX_NSS_FOR_AP, BEACON_INFO; layouts read on 25G332 (MtkBeaconInfo.h)
+    case 0x161: case 0x103: case 0x15a:
+        return true;
+#endif
 #if defined(MTK_ABI_SEQUOIA)
     // HW_ADDR: WCLConfigManager::loadHwMacAddr after the 0x31 event. The 0x37 above is the GUARD_INTERVAL ioctl, not the
     // 0x37 driver-available event that postWclReady posts (events and ioctls are separate number spaces).
@@ -51,6 +62,7 @@ bool commandAllowed(int cmd) {
         return false;
     }
 }
+
 } // namespace
 
 // ---- probe: enabled and the ABI guard ----------------------------------------------------------------------------------
@@ -171,20 +183,128 @@ bool WTLWirelessNative::makeFaultReporter(IOService *owner) {
 
 // ---- start / stop --------------------------------------------------------------------------------------------------------
 
+namespace {
+uint64_t uptimeMs() {
+    uint64_t abs = 0, ns = 0;
+    clock_get_uptime(&abs);
+    absolutetime_to_nanoseconds(abs, &ns);
+    return ns / 1000000ull;
+}
+} // namespace
+
+// Z1b2: one line for the 11ax question. caps = GET CARD_CAPABILITIES answered (he = how many carried bit 143, times = uptime in ms
+// (as the core's MtkHeFwReadMs); start = when this kext started, ra = caller's return address minus IO80211Family's
+// sendToBpfTap); wclready = 0x37 + 0x31 posted
+// (WCLConfigManager loads its copy of the capabilities only on that "firmware loaded" notification); phymode = GET 0x0e that
+// reached the driver (WCL answers it itself, so normally 0).
+void WTLWirelessNative::heDiagPublish() {
+    if (!chipInfo.he) return;                       // only with 11ax announced (mtkhe=1): without it the registry stays as it was
+    char s[200];
+    snprintf(s, sizeof(s), "start %llu; caps n %u he %u first %llu last %llu ra %+lld; wclready n %u first %llu last %llu; phymode %u; bit143 %s",
+             startMs, capsCalls, capsHe, capsFirstMs, capsLastMs, (long long)capsCaller, wclReadyPosts, wclReadyFirstMs, wclReadyLastMs,
+             phyModeReq, chipInfo.he ? "announced" : "off");
+    setProperty("MtkNativeHeDiag", s);
+}
+
+void WTLWirelessNative::noteWclReadyPosted() {
+    uint64_t t = uptimeMs();                        // absolute uptime, as MtkHeFwReadMs
+    if (!wclReadyPosts++) wclReadyFirstMs = t;
+    wclReadyLastMs = t;
+    if (wclCountryHold()) wclCountryHoldUntilMs = t + kWclCountryHoldMs;
+    heDiagPublish();
+    wclReadyDiagPublish();
+}
+
+// M7 O1.2: the hold is only the explicit boot-arg mtkwclcountry=0 now (the Z1b3 counter-test). By default WCL's SET goes to
+// the core like any other: the core's domain for CH comes from wireless-regdb (149-165 stay active) and a reload waits
+// while awdl0 is up instead of being dropped (MtkReg.h, MtkCountryDiag on the core).
+bool WTLWirelessNative::wclCountryHold() const {
+    return wclCountryArg == 0;
+}
+
+// Z1b3: sets = SET COUNTRY_CODE from macOS, held = not handed to the core (within the hold after 0x37 + 0x31), applied = handed
+// to the core (its MtkCountry shows the result), last = uptime ms of the last SET, now = what getCOUNTRY_CODE reports.
+void WTLWirelessNative::countryDiagPublish() {
+    char s[128];
+    snprintf(s, sizeof(s), "sets %u; held %u; applied %u; last %llu ms %c%c; hold %s",
+             countrySets, countryHeld, countryApplied, countryLastMs, countryCode[0] ? countryCode[0] : '?',
+             countryCode[1] ? countryCode[1] : '?', wclCountryHold() ? "on" : "off");
+    setProperty("MtkNativeCountryDiag", s);
+}
+
+
+// Z1b3: one line per change. mode 0 off / 1 every request / 2 once, not while awdl0 is up / 3 once; req = power-on requests
+// (setPOWER on; the start request is not counted), posts = 0x37 + 0x31 sent (awdlup = of those while awdl0's data path was up), deferred = requests that waited
+// for awdl0 to go down, dropped = repeats refused by mode 2 / 3; first / last = uptime in ms of the posts.
+void WTLWirelessNative::wclReadyDiagPublish() {
+    if (!iface) return;
+    uint32_t c[5];
+    iface->wclReadyCounts(c);
+    char s[224];
+    uint32_t cc[3];
+    iface->wclCcCounts(cc);
+    snprintf(s, sizeof(s), "mode %u; req %u; posts %u (awdlup %u) first %llu last %llu; deferred %u; dropped %u; cc-reload req %u posts %u dropped %u",
+             iface->wclReadyModeNow(), c[1], c[0], c[4], wclReadyFirstMs, wclReadyLastMs, c[2], c[3], cc[1], cc[0], cc[2]);
+    setProperty("MtkNativeWclReadyDiag", s);
+}
+
+uint8_t WTLWirelessNative::sixLevel(mtk_sixg_info *info) const {
+    mtk_sixg_info i;
+    bzero(&i, sizeof(i));
+    i.size = sizeof(i);
+    if (!ops7 || !core || ops7->get_sixg(core, &i) != 0) i.mode = 0;
+    if (info) *info = i;
+    // the core lists 6 GHz (sixHw) only when the firmware reported it, or mtk6gopt 0x20 forces it
+    return (i.mode && i.hw != 0 && (i.hw != 0xff || (i.opt & 0x20u))) ? i.mode : 0;
+}
+
+bool WTLWirelessNative::sixConfigured() const {
+    mtk_sixg_info i;
+    bzero(&i, sizeof(i));
+    i.size = sizeof(i);
+    return ops7 && core && ops7->get_sixg(core, &i) == 0 && i.mode >= 1;
+}
+
 bool WTLWirelessNative::start(IOService *provider) {
+    startMs = uptimeMs();
     nativeCallInit();
+    if (!rejLock) rejLock = IOLockAlloc();
     nativeTrace(this, "ctl:start");
     // v6 (0.13.0) adds chip facts and channels with a band, v5 (0.12.1) the rate details and the country code, v4 (0.11.0)
     // set_mac; a v3 core (0.10.0) still works. Boot-arg mtknativeops=N stops at version N, to test the fallbacks.
-    uint32_t maxOps = 6;
+    uint32_t maxOps = 8;
     PE_parse_boot_argn("mtknativeops", &maxOps, sizeof(maxOps));
-    if (maxOps >= 6 && provider &&
+    // M7 6G: v8 = v7 + get_sixg (and mtk_bss_info.band valid)
+    if (maxOps >= 8 && provider &&
+        provider->callPlatformFunction(MTK_CORE_OPS_V7, false, (void *)&ops7, &core, nullptr, nullptr) == kIOReturnSuccess &&
+        ops7 && core && ops7->v6.v5.v4.v3.v2.v1.version == MTK_CORE_API_V7 &&
+        ops7->v6.v5.v4.v3.v2.v1.size >= sizeof(mtk_core_ops_v7) && ops7->get_sixg) {
+            ops6 = &ops7->v6;
+        ops5 = &ops6->v5;
+        ops4 = &ops5->v4;
+        ops = &ops4->v3;
+    } else {
+        ops7 = nullptr;
+        core = nullptr;
+    }
+    if (!ops && maxOps >= 7 && provider &&
+        provider->callPlatformFunction(MTK_CORE_OPS_V7, false, (void *)&ops7, &core, nullptr, nullptr) == kIOReturnSuccess &&
+        ops7 && core && ops7->v6.v5.v4.v3.v2.v1.version == MTK_CORE_API_V7 && ops7->v6.v5.v4.v3.v2.v1.size >= sizeof(mtk_core_ops_v7)) {
+        ops6 = &ops7->v6;
+        ops5 = &ops6->v5;
+        ops4 = &ops5->v4;
+        ops = &ops4->v3;
+    } else if (!ops) {
+        ops7 = nullptr;
+        core = nullptr;
+    }
+    if (!ops && maxOps >= 6 && provider &&
         provider->callPlatformFunction(MTK_CORE_OPS_V6, false, (void *)&ops6, &core, nullptr, nullptr) == kIOReturnSuccess &&
         ops6 && core && ops6->v5.v4.v3.v2.v1.version == MTK_CORE_API_V6 && ops6->v5.v4.v3.v2.v1.size >= sizeof(mtk_core_ops_v6)) {
         ops5 = &ops6->v5;
         ops4 = &ops5->v4;
         ops = &ops4->v3;
-    } else {
+    } else if (!ops) {
         ops6 = nullptr;
         core = nullptr;
     }
@@ -214,7 +334,7 @@ bool WTLWirelessNative::start(IOService *provider) {
         declineCore(provider, "no core ops v3");
         return false;
     }
-    const uint32_t opsVer = ops6 ? 6u : ops5 ? 5u : ops4 ? 4u : 3u;
+    const uint32_t opsVer = ops7 ? 7u : ops6 ? 6u : ops5 ? 5u : ops4 ? 4u : 3u;
     nativeTrace(this, "ctl:core ops v%u", opsVer);
     // what the chip is: from a v6 core, else what every older core drives (MT7925, two streams, 2.4 and 5 GHz, 80 MHz)
     bzero(&chipInfo, sizeof(chipInfo));
@@ -233,6 +353,7 @@ bool WTLWirelessNative::start(IOService *provider) {
         snprintf(s, sizeof(s), "%s, bands %u, %u streams, width %u, core ops v%u", chipInfo.name, chipInfo.bands, chipInfo.nss,
                  chipInfo.max_bw, opsVer);
         setProperty("MtkNativeChip", s);
+        if (chipInfo.he) setProperty("MtkNativeHeCap", true);   // Z1b: capability bit 143 (11ax) is announced
         setProperty("MtkNativeCoreOps", (uint64_t)opsVer, 32);
     }
     if (ops->v2.v1.get_mac(core, mac) != 0) {
@@ -265,6 +386,7 @@ bool WTLWirelessNative::start(IOService *provider) {
     rel(media);
     nativeTrace(this, "ctl:media auto=%u", mediaOK);
     setProperty("MtkNativeVersion", MTK_NATIVE_VERSION);
+    setProperty("MtkBuild", MTK_BUILD_ID);
     setProperty("MtkNativeAbiGeneration", MTK_ABI_GENERATION);
     registerService();
     OSBoolean *withIf = OSDynamicCast(OSBoolean, getProperty("MtkNativeInterface"));
@@ -333,6 +455,7 @@ bool WTLWirelessNative::makeInterface() {
     return true;
 }
 
+
 void WTLWirelessNative::dropInterface() {
     if (!iface) return;
     WTLWirelessNativeIf *ifc = iface;
@@ -358,6 +481,7 @@ void WTLWirelessNative::free() {
     rel(ownLoop);     ownLoop = nullptr;
     rel(provLoop);    provLoop = nullptr;
     nativeCallFree();
+    if (rejLock) { IOLockFree(rejLock); rejLock = nullptr; }
     super::free();
 }
 
@@ -373,8 +497,11 @@ IO80211WorkQueue *WTLWirelessNative::getWorkQueue() const {
 }
 
 IOWorkLoop *WTLWirelessNative::getWorkLoop() const {
+    // Return ownLoop (NOT wq, whose workThread is NULL and panics IONetworkController::start in ml_thread_policy;
+    // and NOT provLoop/coreLoop, which puts IONetworkController::_cmdGate on coreLoop and causes an AB/BA deadlock
+    // with wq when IO80211AWDLPeerManager::reportDataPathEvents holds _cmdGate and sleeps on wq while wq's
+    // submitPackets waits on coreLoop). Once super::start returns (started == true), return wq.
     if (started && wq) return (IOWorkLoop *)wq;
-    if (provLoop) return provLoop;
     WTLWirelessNative *self = const_cast<WTLWirelessNative *>(this);
     if (!self->ownLoop) self->ownLoop = IOWorkLoop::workLoop();
     return self->ownLoop;
@@ -409,9 +536,39 @@ IOReturn WTLWirelessNative::newUserClient(task_t task, void *securityID, UInt32 
 int WTLWirelessNative::isCommandProhibited(int cmd) {
     nativeCall(this, 'I', (uint32_t)cmd);
     if (commandAllowed(cmd)) return 0;
+    if (cmd == 0x1cd && chipInfo.he) return 0;              // Z1b: WCL_ULOFDMA_STATE, sent by WCL11axManager once 11ax is announced
+#if !defined(MTK_ABI_SEQUOIA)
+    if (cmd == 0x1c1 && sixLevel() >= 1) return 0;          // M7 6G: WCL_CHANNELS_INFO (WTLWirelessNativeReq.cpp)
+#endif
+    if (cmd == 0x0e) { phyModeReq++; heDiagPublish(); }      // Z1b2: PHY_MODE reaching the driver (refused as before)
     if ((++rejected & 63) == 1) setProperty("MtkNativeRejected", (uint64_t)rejected, 32);
+    noteRejected(cmd);
     return kProhibited;
 }
+
+// M7 O1.3: ids and counts only (MtkRejectTop.h)
+void WTLWirelessNative::noteRejected(int cmd) {
+    if (!rejLock) return;
+    char s[400];
+    IOLockLock(rejLock);
+    uint64_t now = uptimeMs();
+    bool publish = mtk_rej_note(&rejTop, (uint32_t)cmd, now) != 0;
+    if (publish) mtk_rej_format(&rejTop, now, s, sizeof(s));
+    IOLockUnlock(rejLock);
+    if (publish) setProperty("MtkNativeRejectTop", s);
+}
+
+IO80211SkywalkInterface *WTLWirelessNative::getPrimarySkywalkInterface() {
+    return iface;
+}
+
+IO80211VirtualInterface *WTLWirelessNative::createVirtualInterface(ether_addr *addr, uint32_t role) {
+    return super::createVirtualInterface(addr, role);
+}
+
+// Mirrors AppleBCMWLANCore::createProxInterface (25G342): alloc + IO80211VirtualInterface::init(role=6, "awdl") +
+// attach + RegistrationInfo (+0x30="awdl", +0x38=0, +0x3c=0x40, +0x40=4, +0x108=mac) + startWithInfo -> copy BSD name
+// into data+0x10 (16 bytes).
 
 IOReturn WTLWirelessNative::handleCardSpecific(IO80211SkywalkInterface *, unsigned long cmd, void *, bool set) {
     nativeCall(this, 'H', (uint32_t)cmd | (set ? 0x80000000u : 0));
@@ -458,11 +615,36 @@ IOReturn WTLWirelessNative::getCARD_CAPABILITIES(IO80211SkywalkInterface *, appl
     d[0x04] = 0x6f;
     d[0x05] = 0xe6;
     d[0x06] = 0x61 | 0x10 | 0x02;
-    d[0x07] = 0x04;
+    d[0x07] = 0x04 | ((chipInfo.bands & MTK_CAP_5G) ? 0x20 : 0);   // bit 29 (0xb37 & 0x20): 5 GHz dual-band (AWDL Ch 44)
     d[0x09] = 0x40 | 0x01;
     d[0x0a] = 0x04;
     d[0x0c] = 0x01;
     d[0x0d] = 0x02;
+    // Z1b: bit 143 = 11ax (byte 0x15 bit 7; AppleBCMWLANCore sets it for firmware feature 11ax). WCL reads the capabilities once
+    // per firmware load, so the core decides at start (mtk_chip_info.he: mtkhe=1, MT7925, firmware reports HE). Only this bit of
+    // byte 0x15: not 140 (EHT), 139 (MLO) or 137. It also makes the Family mark awdl0 as HE capable in its data-path TLV.
+    if (chipInfo.he) d[0x15] |= 0x80;
+#if !defined(MTK_ABI_SEQUOIA)
+    // M7 6G: bit 94 (byte 0x0f bit 6) = 6 GHz (AppleBCMWLANCore sets it for a 6E-capable firmware; WCL then asks 0x1c1 and
+    // keeps 6 GHz beacons). Only with mtk6g >= 1 and a firmware that reports 6 GHz. Bit 95 (6 GHz standard power) never.
+    if (sixLevel() >= 1) d[0x0f] |= 0x40;
+#endif
+    // M7 O5.2c (mtksae=1): the bits AppleBCMWLANCore::getCARD_CAPABILITIES (25G332) sets for BCM firmware features 0x26
+    // (checkForPMFSupport): byte 0x0a bit 4 = bit 52; 0x41 (checkForWPA3SAESupport): byte 0x0d bit 3 = bit 75; 0x64
+    // (isSaeH2eEnabled): byte 0x10 bit 3 = bit 99. Without them WCL never offers an SAE join (cipher 10) to the driver.
+    if (saeCaps) {
+        d[0x0a] |= 0x10;
+        d[0x0d] |= 0x08;
+        d[0x10] |= 0x08;
+    }
+    {                                                       // Z1b2 diagnostics
+        uint64_t t = uptimeMs();                        // absolute uptime, as MtkHeFwReadMs
+        if (!capsCalls++) capsFirstMs = t;
+        capsLastMs = t;
+        if (d[0x15] & 0x80) capsHe++;
+        capsCaller = 0;
+        heDiagPublish();
+    }
     if (!capsTraced) {
         capsTraced = true;
         nativeTrace(this, "ioctl:CARD_CAPABILITIES answered");
@@ -516,14 +698,25 @@ IOReturn WTLWirelessNative::setCOUNTRY_CODE(IO80211SkywalkInterface *, apple8021
     if (!data) return kIOReturnBadArgument;
     const uint8_t *d = (const uint8_t *)data + 4;
     countryFromOs = !(d[0] == 'X' && d[1] == 'Z');
+    uint64_t now = uptimeMs();
+    countrySets++;
+    countryLastMs = now;
     if (memcmp(countryCode, d, sizeof(countryCode)) != 0) {
         memcpy(countryCode, d, sizeof(countryCode));
         int rc = -2;
-        if (ops5 && core && provLoop)
-            provLoop->runAction(&WTLWirelessNative::gatedSetCountry, this, &rc, nullptr, nullptr, nullptr);
+        if (now < wclCountryHoldUntilMs) {
+            countryHeld++;                         // Z1b3: from WCL's firmware-loaded chain; the core keeps its domain
+            rc = -3;
+        } else {
+            countryApplied++;
+            if (ops5 && core && provLoop)
+                provLoop->runAction(&WTLWirelessNative::gatedSetCountry, this, &rc, nullptr, nullptr, nullptr);
+            if (rc == 0 && iface && sixConfigured()) iface->requestWclCountryReload();   // R3 H2 part 2 (mtkwclcc=1)
+        }
         nativeTrace(this, "ioctl:setCOUNTRY_CODE %c%c (core %d)", countryCode[0] ? countryCode[0] : '?',
                     countryCode[1] ? countryCode[1] : '?', rc);
     }
+    countryDiagPublish();
     return kIOReturnSuccess;
 }
 

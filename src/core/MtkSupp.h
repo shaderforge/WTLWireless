@@ -56,6 +56,9 @@ struct mtk_supp_ops {
     int (*install_gtk)(void *ctx, int keyid, const uint8_t *gtk, size_t gtklen, const uint8_t rsc[8]);
     // fill buf with n random bytes (SNonce)
     void (*random)(void *ctx, uint8_t *buf, size_t n);
+    // M7 O5.2c, PMF: install the integrity group key (BIP-CMAC-128, 16 bytes, key id 4 or 5; ipn = IPN, 6 bytes
+    // little endian). May be NULL when management frame protection is not negotiated. 0 on success.
+    int (*install_igtk)(void *ctx, int keyid, const uint8_t igtk[16], const uint8_t ipn[6]);
 };
 
 enum mtk_supp_state { MTK_SUPP_IDLE = 0, MTK_SUPP_WAIT_M1, MTK_SUPP_WAIT_M3, MTK_SUPP_DONE };
@@ -98,6 +101,16 @@ struct mtk_supp {
     size_t gtk_len;
     int gtk_installed, gtk_id;
     uint8_t eapol_ver;           // EAPOL protocol version to answer with (the AP's, at most 2)
+    // M7 O5.2c (mtk_supp_set_akm): AKM suite type 2 (PSK, default), 6 (PSK-SHA256) or 8 (SAE); the key descriptor
+    // version follows from it (2, 3, 0); mfp = management frame protection negotiated (an IGTK KDE is required)
+    uint8_t akm, kver, mfp;
+    uint8_t ap_rsnxe[258];       // the AP's RSNXE from its beacon (any length an element can have), for message 3
+    size_t ap_rsnxe_len;
+    uint8_t m3_rsnxe;            // R1 H2: what message 3 carried, MTK_M3X_* (diagnostics, no key material)
+    uint8_t td_bits;             // R1 H6: Transition Disable bitmap (KDE 50-6F-9A:0x20) of a verified message 3, 0 = none
+    uint8_t igtk_inst[16];
+    int igtk_installed, igtk_id;
+    uint32_t igtk_installs;
     // counters
     uint32_t m1, m2, m3, m4, g1, g2, bad_mic, replays, dropped, reinstall_skipped, ptk_installs, gtk_installs;
     int last_error;
@@ -111,10 +124,30 @@ void mtk_supp_init(struct mtk_supp *s, const struct mtk_supp_ops *ops, const uin
 int mtk_supp_rx(struct mtk_supp *s, const uint8_t *eapol, size_t len);
 // Forget every key and nonce
 void mtk_supp_clear(struct mtk_supp *s);
+// M7 O5.2c: after mtk_supp_init, switch to AKM 6 or 8 (2 stays the default) and say whether PMF was negotiated;
+// rsnxe = the AP's RSNX element (tag 244) from its beacon or probe response, may be NULL. Returns 0, -1 for another AKM.
+int mtk_supp_set_akm(struct mtk_supp *s, uint8_t akm, int mfp, const uint8_t *rsnxe, size_t rsnxe_len);
+// R1 H2: the RSNXE check of message 3 (802.11-2020 12.7.6.4). AKM 8 (SAE): message 3 carries exactly the beacon's RSNXE
+// or neither has one (protects H2E against a downgrade). AKM 2 / 6 (PSK): only an RSNXE that differs from the beacon's is
+// refused; message 3 without one, or with one the beacon did not show, is accepted. Real transition APs leave the RSNXE out
+// of message 3 for a station that associated with PSK (no RSNXE in its request), and the PSK join must keep working there,
+// with mtksae=0 too. What message 3 had is kept in m3_rsnxe:
+enum { MTK_M3X_NONE = 0, MTK_M3X_MATCH = 1, MTK_M3X_MISSING = 2, MTK_M3X_EXTRA = 3, MTK_M3X_DIFFERS = 4 };
+// 1 = acceptable (also sets s->m3_rsnxe); m3 = the RSNXE in message 3's key data (whole element) or NULL
+int mtk_supp_rsnxe_ok(struct mtk_supp *s, const uint8_t *m3, size_t m3_len);
 
 // Build our RSN element for a WPA2-PSK CCMP association: version 1, group cipher `group` (00-0F-AC:group),
 // pairwise CCMP, AKM PSK, RSN capabilities 0. Returns its length (22).
 size_t mtk_rsn_ie_psk(uint8_t *out, uint8_t group);
+
+// M7 O5.2c: our RSN element for an association with AKM 00-0F-AC:akm (2, 6, 8), pairwise CCMP, group cipher `group`,
+// RSN capabilities caps (MFPC 0x80, MFPR 0x40); with caps & MFPC also PMKID count 0 and the group management cipher
+// BIP-CMAC-128 (00-0F-AC:6). pmkid (16 bytes, may be NULL) goes into the PMKID list. Returns the element length.
+size_t mtk_rsn_ie_build(uint8_t *out, uint8_t group, uint8_t akm, uint16_t caps, const uint8_t *pmkid);
+// RSNX element (tag 244) with the SAE hash-to-element bit (bit 5); returns 3
+size_t mtk_rsnxe_build_h2e(uint8_t *out);
+// 1 when an RSNXE (whole element, tag 244) has the SAE hash-to-element bit
+int mtk_rsnxe_has_h2e(const uint8_t *ie, size_t len);
 
 // What an AP's RSN element (tag 48) or WPA vendor element (dd 00 50 f2 01) offers, as MtkUserApi.h bitmaps
 struct mtk_rsn_info {
@@ -123,6 +156,8 @@ struct mtk_rsn_info {
     uint8_t pairwise;            // MTK_CIPHER_* bits
     uint8_t group;               // group cipher suite type (2 TKIP, 4 CCMP, ...), 0xff = unknown OUI
     uint16_t caps;               // RSN capabilities (bit 6 MFPR, bit 7 MFPC); 0 for WPA1
+    uint32_t akm_types;          // M7 O5.2c: bit n for AKM 00-0F-AC:n (n < 32), RSN only: tells SAE (8) from FT-SAE (9)
+    uint8_t gmgmt;               // group management cipher suite type (6 = BIP-CMAC-128), 0 when absent, 0xff = unknown OUI
 };
 #define MTK_RSN_CAP_MFPR 0x0040
 #define MTK_RSN_CAP_MFPC 0x0080

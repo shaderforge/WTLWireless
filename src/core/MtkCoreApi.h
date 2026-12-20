@@ -56,7 +56,7 @@ struct mtk_link_info {
     uint32_t enabled;           // front end enabled (set_enabled)
     uint8_t bssid[6];
     uint8_t channel;            // primary channel
-    uint8_t bw;                 // 0 = 20, 1 = 40, 2 = 80 MHz
+    uint8_t bw;                 // 0 = 20, 1 = 40, 2 = 80, 3 = 160 MHz (160 only with boot-arg mtk160=1)
     uint8_t center;             // center channel
     uint8_t nss;                // spatial streams in use
     uint8_t ht, vht;            // HT / VHT association
@@ -93,6 +93,19 @@ struct mtk_fe_callbacks_v2 {
 
 // v2 table. All of the new calls run with the core work loop gate held (a front end on the shared loop is
 // already there; others use runAction). Return 0 on success, -1 bad argument, -2 busy / not ready.
+// M7 O5.2c (boot-arg mtksae=1): ops v2 join with p.key_type == MTK_KEY_SAE passes this struct (p first). The core joins an
+// AP that offers SAE (AKM 00-0F-AC:8) with SAE and management frame protection, and, unless MTK_SAE_F_NO_PSK, falls back
+// to WPA2-PSK on a BSS that offers only PSK (the PMK is derived from the password). p.pmk is ignored. The core keeps a
+// copy of the password while the network is wanted and wipes it on disconnect; the caller should wipe its struct.
+enum { MTK_SAE_F_NO_PSK = 1 };              // transition disable / WPA3-only: never PSK
+struct mtk_join_sae {
+    struct mtk_join_params p;
+    uint8_t pw_len;                         // 1..64
+    uint8_t flags;                          // MTK_SAE_F_*
+    uint8_t _pad[2];
+    uint8_t pw[64];
+};
+
 struct mtk_core_ops_v2 {
     struct mtk_core_ops v1;
     // start a scan of every channel in the domain (results go to the BSS cache, scan_done when finished)
@@ -139,6 +152,7 @@ struct mtk_bss_info {
     uint8_t ssid[32];
     uint8_t security, akm, pairwise, group, flags;   // as mtk_scan_result
     uint8_t probe_resp;       // 1 = the last frame heard was a probe response, 0 = a beacon
+    uint8_t band;             // M7 6G: MTK_CHAN_2G / 5G / 6G (was padding: valid from a v8 core only, else derive from channel)
     uint16_t capability;      // capability information field
     uint16_t beacon_interval; // TUs
     uint16_t ie_len;
@@ -189,16 +203,17 @@ enum { MTK_PHY_LEGACY = 0, MTK_PHY_HT = 1, MTK_PHY_VHT = 2, MTK_PHY_HE = 3 };
 struct mtk_rate_info {
     uint32_t size;              // sizeof(struct mtk_rate_info) the caller was built with; the core fills no more
     uint8_t phy;                // MTK_PHY_*
-    uint8_t mcs;                // per-stream MCS (HT 0-7, VHT 0-9); 0 for legacy
+    uint8_t mcs;                // per-stream MCS (HT 0-7, VHT 0-9, HE 0-11); 0 for legacy
     uint8_t nss;                // spatial streams
     uint8_t short_gi;           // 1 = 400 ns guard interval
-    uint16_t bw_mhz;            // 20 / 40 / 80
+    uint16_t bw_mhz;            // 20 / 40 / 80 / 160 (160 only with mtk160=1)
     uint16_t from_txs;          // 1 = from a TX status record, 0 = the negotiated maximum
     uint32_t tx_kbps;           // the rate above in kbit/s
     uint32_t max_kbps;          // the best rate the association allows
     uint8_t max_mcs;            // highest per-stream MCS both sides support
     uint8_t ap_short_gi;        // the AP accepts a 400 ns guard interval at the association width
-    uint8_t _pad[2];
+    uint8_t he_active;          // Z1b: the association is HE (mtkhe); were padding before, so an older core leaves 0
+    uint8_t he_gi;              // Z1b: HE guard interval 0 = 0.8, 1 = 1.6, 2 = 3.2 us (the TX status has none: 0)
 };
 
 struct mtk_core_ops_v5 {
@@ -206,8 +221,9 @@ struct mtk_core_ops_v5 {
     // Fill *out up to out->size bytes. Any thread, racy off the gate like get_link_info. 0 on success, -2 not associated.
     int (*get_rate_info)(void *core, struct mtk_rate_info *out);
     // The country macOS wants (ISO 3166 alpha2, upper case, or "00"/"XZ" for the world rules). It is applied when no
-    // join is in flight: the firmware's CLC power table for that country and the channel flags the core keeps for it.
-    // Channels can only become more passive than the US set, never more active. Gate held. 0 queued or unchanged.
+    // join is in flight and no scan runs, and (M7) not while the AWDL RX callback is registered (deferred until it is
+    // removed): the firmware's CLC power table for that country and its channel domain from wireless-regdb (MtkReg.h;
+    // DFS channels always passive, unknown countries the old US-derived table). Gate held. 0 queued or unchanged.
     int (*set_country)(void *core, const char alpha2[2]);
 };
 
@@ -232,7 +248,8 @@ struct mtk_chan {
 };
 
 // The chip, and what this driver version does with it. hw_* is the silicon; the plain fields are what a front end
-// may advertise today (6 GHz needs WPA3-SAE, joins are capped at 80 MHz, HE and EHT are not negotiated yet).
+// may advertise today (6 GHz needs WPA3-SAE, joins are capped at 80 MHz, EHT is not negotiated yet). he is 1 only with
+// boot-arg mtkhe=1 on an MT7925 whose firmware reports HE (Z1b): the front end may then announce 11ax.
 struct mtk_chip_info {
     uint32_t size;              // sizeof(struct mtk_chip_info) the caller was built with; the core fills no more
     uint16_t chip_id;           // 0x7925
@@ -254,8 +271,35 @@ struct mtk_core_ops_v6 {
     // The channel of the association (get_link_info's channel, bw and center, with the band). Racy off the gate like
     // get_link_info. 0 on success, -2 not associated.
     int (*get_link_chan)(void *core, struct mtk_chan *out);
-    // Scan results keep get_bss: the core scans 2.4 and 5 GHz only, so mtk_bss_info.channel is still unambiguous.
-    // A band there comes with the 6 GHz scan.
+    // Scan results keep get_bss. From v8 on mtk_bss_info.band says the band (6 GHz channel numbers repeat 2.4 / 5 GHz ones);
+    // get_channels2 lists the 6 GHz channels after 2.4 / 5 GHz when mtk6g >= 1 (a caller with max <= 64 still gets
+    // 2.4 / 5 GHz complete first).
+};
+
+// ---- version 7 (M7 6G): 6 GHz state for the front end ----------------------------------------------------------------
+// MTK_CORE_OPS_V7 returns a struct mtk_core_ops_v8 whose first member is the v6 table (version 7 in it). Callbacks unchanged.
+// With a v7 core mtk_bss_info.band is valid and get_link_chan reports MTK_CHAN_6G for a 6 GHz association.
+#define MTK_CORE_OPS_V7      "mtk-core-ops-v8"
+#define MTK_CORE_API_V7      8
+
+struct mtk_sixg_info {
+    uint32_t size;              // sizeof the caller was built with; the core fills no more
+    uint8_t mode;               // boot-arg mtk6g: 0 off, 1 scan and show, 2 join allowed
+    uint8_t hw;                 // the firmware reports 6 GHz (MT_NIC_CAP_6G): 1 yes, 0 no, 0xff not reported
+    uint8_t allowed;            // the country in force allows 6 GHz and the core lists its channels (0x1c1 byte 0xc85)
+    uint8_t n_ch, n_psc;        // 6 GHz channels in the channel domain, PSC among them
+    uint8_t lpi;                // indoor only (wireless-regdb NO-OUTDOOR)
+    int8_t max_dbm;             // EIRP limit of the country's 6 GHz rule
+    uint8_t join_ok;            // a 6 GHz join would be tried now (mode 2, hardware, and the WPA3 hooks of mtk_six_sec)
+    uint32_t opt;               // boot-arg mtk6gopt (MtkSixG.h MTK_6G_OPT_*)
+    char country[4];
+    char why[48];               // why a 6 GHz join is refused ("needs SAE" ...), "ok" when it is not
+};
+
+struct mtk_core_ops_v7 {
+    struct mtk_core_ops_v6 v6;
+    // Fill *out up to out->size bytes. Any thread (racy, as get_link_info). 0 on success.
+    int (*get_sixg)(void *core, struct mtk_sixg_info *out);
 };
 
 #ifdef __cplusplus
