@@ -40,6 +40,12 @@ case "$ABI" in
   24*) ABIDEF="-DMTK_ABI_SEQUOIA=1"; GEN=sequoia ;;
   *)   ABIDEF=""; GEN=tahoe ;;
 esac
+# the Tahoe native part always compiles the AWDL interface: without its headers for this ABI the build must stop here
+if [ "$GEN" = tahoe ] && [ ! -f "abi/$ABI/IO80211AWDLProtocol.h" ]; then
+  echo "FAIL: abi/$ABI/IO80211AWDLProtocol.h is missing (AWDL headers exist for: $(ls abi/*/IO80211AWDLProtocol.h 2>/dev/null | cut -d/ -f2 | tr '\n' ' '))"
+  echo "  Pick the build of the running kernel collection (sysctl kern.osversion), e.g. ABI=25G342 ./build.sh"
+  exit 1
+fi
 
 SDK=$(xcrun --sdk macosx --show-sdk-path)
 K=$SDK/System/Library/Frameworks/Kernel.framework/Headers
@@ -103,7 +109,7 @@ fi
 
 echo "=== native ($ABI, $GEN)"
 OBJS=""
-for s in MtkNativeTrace WTLWirelessNative WTLWirelessNativeIf WTLWirelessNativeReq; do
+for s in MtkNativeTrace WTLWirelessNative WTLWirelessNativeIf WTLWirelessNativeReq WTLWirelessNativeAwdl; do
   clang++ $CXXFLAGS $ABIDEF -DMTK_BUILD_ID="\"$BID\"" -Iabi/$ABI -Isrc/core -Isrc/native -c src/native/$s.cpp -o out/obj/native/$s.o
   OBJS="$OBJS out/obj/native/$s.o"
 done

@@ -276,11 +276,42 @@ struct mtk_core_ops_v6 {
     // 2.4 / 5 GHz complete first).
 };
 
-// ---- version 7 (M7 6G): 6 GHz state for the front end ----------------------------------------------------------------
-// MTK_CORE_OPS_V7 returns a struct mtk_core_ops_v8 whose first member is the v6 table (version 7 in it). Callbacks unchanged.
-// With a v7 core mtk_bss_info.band is valid and get_link_chan reports MTK_CHAN_6G for a 6 GHz association.
-#define MTK_CORE_OPS_V7      "mtk-core-ops-v8"
-#define MTK_CORE_API_V7      8
+// ---- version 7 (AWDL Phase 2): raw 802.11 AWDL RX/TX, BSSID RFCR filter clear, and rate-limited ROC ----------------
+#define MTK_CORE_OPS_V7      "mtk-core-ops-v7"
+#define MTK_CORE_API_V7      7
+
+typedef void (*mtk_awdl_rx_cb)(void *ctx, const uint8_t *frame, uint32_t len, int8_t rssi);
+
+struct mtk_core_ops_v7 {
+    struct mtk_core_ops_v6 v6;
+    // Register (cb != NULL) or remove (cb == NULL) raw 802.11 AWDL RX callback for frames with Addr3 == bssid.
+    // Called under core gate; must not sleep. 0 on success.
+    int (*awdl_set_rx_cb)(void *core, mtk_awdl_rx_cb cb, void *ctx, const uint8_t bssid[6]);
+    // Enable (1) or restore (0) MT7925 RFCR filter to accept AWDL BSSID frames: clears MT_WF_RFCR_DROP_A3_MAC, A3_BSSID,
+    // A2_BSSID, OTHER_BEACON, OTHER_BSS, OTHER_UC (0x00060f00); restore sets back those of them that were set before.
+    // Gate held. 0 on success.
+    int (*awdl_set_rxfilter)(void *core, int enable);
+    // Request off-channel ROC dwell on channel (1..165) for duration_ms (0 = abort). Rate-limited; refuses while
+    // scan/join is active. Gate held. 0 on success, -2 busy.
+    int (*awdl_roc)(void *core, uint16_t channel, uint32_t duration_ms);
+    // Transmit a raw 802.11 AWDL frame (subtype 13 for Action, 0/8 for Data). Gate held. 0 on success; <0 refused:
+    // -1 bad frame/fw dead, -2 TX off, -3 not associated, -4 scan, -5 ROC held, -6 pending queue full, -7 backoff, -8 ring full.
+    int (*awdl_tx_raw)(void *core, const uint8_t *frame, uint32_t len, uint8_t subtype);
+    // Make the firmware treat mac as a second own address (DEV_INFO, omac_idx 1) so the MAC ACKs unicast to awdl0;
+    // NULL removes it. Without it iOS sees txNoAck for every frame to us (iPhone log 2026-12-04 10:41). Gate held.
+    int (*awdl_set_own_mac)(void *core, const uint8_t mac[6]);
+    // K3 (sprint B3): only valid inside the awdl rx callback: how many us ago the hardware received the frame being
+    // delivered (RXD group 2 timestamp vs LPON TSF), 0xffffffff unknown. Must not sleep.
+    uint32_t (*awdl_rx_age)(void *core);
+    // K3: the station's LPON TSF (us). Gate held. 0 on success.
+    int (*awdl_get_tsf)(void *core, uint64_t *tsf);
+};
+
+// ---- version 8 (M7 6G): 6 GHz state for the front end ----------------------------------------------------------------
+// MTK_CORE_OPS_V8 returns a struct mtk_core_ops_v8 whose first member is the v7 table (version 8 in it). Callbacks unchanged.
+// With a v8 core mtk_bss_info.band is valid and get_link_chan reports MTK_CHAN_6G for a 6 GHz association.
+#define MTK_CORE_OPS_V8      "mtk-core-ops-v8"
+#define MTK_CORE_API_V8      8
 
 struct mtk_sixg_info {
     uint32_t size;              // sizeof the caller was built with; the core fills no more
@@ -296,8 +327,8 @@ struct mtk_sixg_info {
     char why[48];               // why a 6 GHz join is refused ("needs SAE" ...), "ok" when it is not
 };
 
-struct mtk_core_ops_v7 {
-    struct mtk_core_ops_v6 v6;
+struct mtk_core_ops_v8 {
+    struct mtk_core_ops_v7 v7;
     // Fill *out up to out->size bytes. Any thread (racy, as get_link_info). 0 on success.
     int (*get_sixg)(void *core, struct mtk_sixg_info *out);
 };

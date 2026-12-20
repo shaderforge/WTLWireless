@@ -13,12 +13,17 @@ clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-r
 clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
   mtk_super_test.c ../src/core/MtkSuper.c -o "$OUT/mtk_super_test"
 clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer   mtk_rxdrop_test.c -o "$OUT/mtk_rxdrop_test"
+clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
+  mtk_awdl_test.c ../src/core/MtkAwdl.c -o "$OUT/mtk_awdl_test"
 # Z1b: HE element / TLV / rate / gate checks (header only)
 clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
   mtk_he_test.c -o "$OUT/mtk_he_test"
 # M7 O5.2a: 160 MHz on 5 GHz (width, decision, CSA, fallback, element, maps, rates; header only)
 clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
   mtk_he160_test.c -o "$OUT/mtk_he160_test"
+# replay of a local AWDL capture (review M5/M1); skips without one, captures never go into git
+clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
+  mtk_awdl_replay_test.c ../src/core/MtkAwdl.c -o "$OUT/mtk_awdl_replay_test"
 # M7 O1.2: channel domain per country (wireless-regdb table) and the country change state machine (header only)
 clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
   mtk_reg_test.c -o "$OUT/mtk_reg_test"
@@ -44,6 +49,8 @@ clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-r
 "$OUT/mtk_rxdrop_test" || exit 1
 "$OUT/mtk_he_test" || exit 1
 "$OUT/mtk_he160_test" || exit 1
+"$OUT/mtk_awdl_test" || exit 1
+"$OUT/mtk_awdl_replay_test" || exit 1
 "$OUT/mtk_super_test" || exit 1
 # M7 O5.2c: SHA-256 family, P-256, SAE, AKM 8 / PMF / BIP (published vectors; CMACs re-checked with openssl below)
 clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \

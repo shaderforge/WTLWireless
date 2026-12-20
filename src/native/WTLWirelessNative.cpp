@@ -9,9 +9,11 @@
 #endif
 #define MTK_NATIVE_VERSION "0.15.5"   // also Info.plist (build.sh checks they match)
 #include "WTLWirelessNativeIf.hpp"
+#include "WTLWirelessNativeAwdl.hpp"
 #include "MtkNativeAbi.hpp"
 #include "MtkNativeTrace.hpp"
 #include "MtkAbiCompat.h"
+#include "MtkAwdlGuard.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/network/IONetworkMedium.h>
 #include <kern/clock.h>
@@ -63,6 +65,26 @@ bool commandAllowed(int cmd) {
     }
 }
 
+bool awdlCommandAllowed(int cmd) {
+    switch (cmd) {
+    case 0x5e: case 0x61:                                   // VIRTUAL_IF_CREATE, VIRTUAL_IF_PARENT
+    case 0x01: case 0x09: case 0x9a: case 0xcf: case 0xd6: case 0x23a:   // SSID, BSSID, HT/CHANNELS_INFO/VHT/HE
+    case 0x74: case 0x75: case 0x76: case 0x78: case 0x7a: case 0x7d: case 0x7e:
+    case 0x81: case 0x82: case 0x84: case 0x86: case 0x87: case 0x88:
+    case 0x8f: case 0x94: case 0x95: case 0x97: case 0x9b: case 0x9e:
+    case 0xa2: case 0xa3: case 0xa4:
+    case 0xcd: case 0xd0: case 0xd5: case 0xd9: case 0xdb: case 0xdc: case 0xdf:
+    case 0xe1: case 0xe2: case 0xe5: case 0xf4: case 0xf7:
+    case 0x106: case 0x107: case 0x125:
+    case 0x152: case 0x155: case 0x156: case 0x157: case 0x158:
+    case 0x185: case 0x19b: case 0x19f: case 0x1a0: case 0x1a1: case 0x1a2: case 0x1a3:
+    case 0x1b0: case 0x1c2: case 0x1c3: case 0x1d2: case 0x1d3:
+    case 0x1f7: case 0x22e: case 0x236: case 0x23f:
+        return true;
+    default:
+        return false;
+    }
+}
 } // namespace
 
 // ---- probe: enabled and the ABI guard ----------------------------------------------------------------------------------
@@ -232,6 +254,9 @@ void WTLWirelessNative::countryDiagPublish() {
     setProperty("MtkNativeCountryDiag", s);
 }
 
+bool WTLWirelessNative::awdlDatapathUp() const {
+    return awdlOn && awdl && awdl->datapathUp();
+}
 
 // Z1b3: one line per change. mode 0 off / 1 every request / 2 once, not while awdl0 is up / 3 once; req = power-on requests
 // (setPOWER on; the start request is not counted), posts = 0x37 + 0x31 sent (awdlup = of those while awdl0's data path was up), deferred = requests that waited
@@ -252,7 +277,7 @@ uint8_t WTLWirelessNative::sixLevel(mtk_sixg_info *info) const {
     mtk_sixg_info i;
     bzero(&i, sizeof(i));
     i.size = sizeof(i);
-    if (!ops7 || !core || ops7->get_sixg(core, &i) != 0) i.mode = 0;
+    if (!ops8 || !core || ops8->get_sixg(core, &i) != 0) i.mode = 0;
     if (info) *info = i;
     // the core lists 6 GHz (sixHw) only when the firmware reported it, or mtk6gopt 0x20 forces it
     return (i.mode && i.hw != 0 && (i.hw != 0xff || (i.opt & 0x20u))) ? i.mode : 0;
@@ -262,7 +287,7 @@ bool WTLWirelessNative::sixConfigured() const {
     mtk_sixg_info i;
     bzero(&i, sizeof(i));
     i.size = sizeof(i);
-    return ops7 && core && ops7->get_sixg(core, &i) == 0 && i.mode >= 1;
+    return ops8 && core && ops8->get_sixg(core, &i) == 0 && i.mode >= 1;
 }
 
 bool WTLWirelessNative::start(IOService *provider) {
@@ -276,15 +301,16 @@ bool WTLWirelessNative::start(IOService *provider) {
     PE_parse_boot_argn("mtknativeops", &maxOps, sizeof(maxOps));
     // M7 6G: v8 = v7 + get_sixg (and mtk_bss_info.band valid)
     if (maxOps >= 8 && provider &&
-        provider->callPlatformFunction(MTK_CORE_OPS_V7, false, (void *)&ops7, &core, nullptr, nullptr) == kIOReturnSuccess &&
-        ops7 && core && ops7->v6.v5.v4.v3.v2.v1.version == MTK_CORE_API_V7 &&
-        ops7->v6.v5.v4.v3.v2.v1.size >= sizeof(mtk_core_ops_v7) && ops7->get_sixg) {
-            ops6 = &ops7->v6;
+        provider->callPlatformFunction(MTK_CORE_OPS_V8, false, (void *)&ops8, &core, nullptr, nullptr) == kIOReturnSuccess &&
+        ops8 && core && ops8->v7.v6.v5.v4.v3.v2.v1.version == MTK_CORE_API_V8 &&
+        ops8->v7.v6.v5.v4.v3.v2.v1.size >= sizeof(mtk_core_ops_v8) && ops8->get_sixg) {
+        ops7 = &ops8->v7;
+        ops6 = &ops7->v6;
         ops5 = &ops6->v5;
         ops4 = &ops5->v4;
         ops = &ops4->v3;
     } else {
-        ops7 = nullptr;
+        ops8 = nullptr;
         core = nullptr;
     }
     if (!ops && maxOps >= 7 && provider &&
@@ -334,7 +360,7 @@ bool WTLWirelessNative::start(IOService *provider) {
         declineCore(provider, "no core ops v3");
         return false;
     }
-    const uint32_t opsVer = ops7 ? 7u : ops6 ? 6u : ops5 ? 5u : ops4 ? 4u : 3u;
+    const uint32_t opsVer = ops8 ? 8u : ops7 ? 7u : ops6 ? 6u : ops5 ? 5u : ops4 ? 4u : 3u;
     nativeTrace(this, "ctl:core ops v%u", opsVer);
     // what the chip is: from a v6 core, else what every older core drives (MT7925, two streams, 2.4 and 5 GHz, 80 MHz)
     bzero(&chipInfo, sizeof(chipInfo));
@@ -392,6 +418,29 @@ bool WTLWirelessNative::start(IOService *provider) {
     OSBoolean *withIf = OSDynamicCast(OSBoolean, getProperty("MtkNativeInterface"));
     uint32_t wantIf = withIf && withIf->isTrue();
     PE_parse_boot_argn("mtknativeif", &wantIf, sizeof(wantIf));
+    OSBoolean *withAwdl = OSDynamicCast(OSBoolean, getProperty("MtkNativeAwdl"));
+    uint32_t wantAwdl = withAwdl && withAwdl->isTrue();
+    PE_parse_boot_argn("mtknativeawdl", &wantAwdl, sizeof(wantAwdl));
+    uint32_t wclCountry = 0;
+    if (PE_parse_boot_argn("mtkwclcountry", &wclCountry, sizeof(wclCountry))) wclCountryArg = wclCountry != 0;   // Z1b3
+#if !defined(MTK_ABI_SEQUOIA)
+    uint32_t saeArg = 0;
+    if (PE_parse_boot_argn("mtksae", &saeArg, sizeof(saeArg))) saeCaps = saeArg == 1;   // M7 O5.2c
+#endif
+    awdlOn = wantAwdl != 0;
+    if (awdlOn) {
+        char why[96];
+        if (!awdlFamilyVerified(why, sizeof(why))) {
+            awdlOn = false;
+            IOLog("WTLWirelessNative: AWDL NOT activated: %s\n", why);
+            nativeTrace(this, "ctl:AWDL NOT activated: %s", why);
+            setProperty("MtkNativeAwdlDeclined", why);
+        } else {
+            nativeTrace(this, "ctl:AWDL IO80211Family %s", why);
+            setProperty("MtkNativeAwdlFamily", why);
+        }
+    }
+    setProperty("MtkNativeAwdlActive", awdlOn);
     if (!mediaOK || !wantIf) {
         nativeTrace(this, "ctl:controller only (%s)", mediaOK ? "no interface requested" : "no media dictionary");
         declineCore(provider, mediaOK ? "controller only, no interface requested" : "controller only, no media dictionary");
@@ -455,6 +504,54 @@ bool WTLWirelessNative::makeInterface() {
     return true;
 }
 
+// K5: the AWDL headers and every offset of the AWDL path were verified against one IO80211Family binary, not just a build
+// label (25G332 and 25G342 share the xnu tag; sw_vers reads the OS cryptex). The Mach-O header of the loaded IO80211Family
+// sits SendToBpfTapOffset bytes below sendToBpfTap (fileset KC: one contiguous __TEXT per kext); its LC_UUID must be one
+// of MtkNativeAbi/AwdlIO80211. Anything else: AWDL stays off, Wi-Fi is not affected.
+bool WTLWirelessNative::awdlFamilyVerified(char *why, size_t n) {
+    OSDictionary *abi = OSDynamicCast(OSDictionary, getProperty("MtkNativeAbi"));
+    OSArray *list = abi ? OSDynamicCast(OSArray, abi->getObject("AwdlIO80211")) : nullptr;
+    if (!list || !list->getCount()) {
+        snprintf(why, n, "no AwdlIO80211 allow-list in MtkNativeAbi");
+        return false;
+    }
+    const uint8_t *fn = mtk_guard_follow((const uint8_t *)(uintptr_t)&mtkSymSendToBpfTapCtl);
+    bool sawHeader = false;
+    uint8_t got[16] = {};
+    for (unsigned i = 0; i < list->getCount(); i++) {
+        OSDictionary *e = OSDynamicCast(OSDictionary, list->getObject(i));
+        OSString *u = e ? OSDynamicCast(OSString, e->getObject("UUID")) : nullptr;
+        OSNumber *off = e ? OSDynamicCast(OSNumber, e->getObject("SendToBpfTapOffset")) : nullptr;
+        uint8_t want[16];
+        if (!u || !off || mtk_guard_parse_uuid(u->getCStringNoCopy(), want) != 0) continue;
+        uint64_t o = off->unsigned64BitValue();
+        if (!fn || o < 0x1000 || o > 0x1000000 || (uintptr_t)fn < o) continue;
+        const uint8_t *hdr = fn - o;
+        if (((uintptr_t)hdr & 0xfffu) != 0) continue;           // a kext's Mach-O header starts a page
+        if (mtk_guard_macho_uuid(hdr, (size_t)o, got) != 0) continue;
+        sawHeader = true;
+        if (!memcmp(got, want, 16)) {
+            snprintf(why, n, "UUID %s verified", u->getCStringNoCopy());
+            return true;
+        }
+    }
+    if (sawHeader)
+        snprintf(why, n, "IO80211Family UUID %02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X not allow-listed",
+                 got[0], got[1], got[2], got[3], got[4], got[5], got[6], got[7], got[8], got[9], got[10], got[11], got[12],
+                 got[13], got[14], got[15]);
+    else
+        snprintf(why, n, "IO80211Family Mach-O header not found at any allow-listed offset");
+    return false;
+}
+
+void WTLWirelessNative::dropAwdl() {
+    if (!awdl) return;
+    WTLWirelessNativeAwdl *a = awdl;
+    awdl = nullptr;
+    a->stop(this);
+    a->detach(this);
+    a->release();
+}
 
 void WTLWirelessNative::dropInterface() {
     if (!iface) return;
@@ -465,11 +562,13 @@ void WTLWirelessNative::dropInterface() {
 }
 
 void WTLWirelessNative::stop(IOService *provider) {
+    dropAwdl();
     dropInterface();
     super::stop(provider);
 }
 
 void WTLWirelessNative::free() {
+    dropAwdl();
     dropInterface();
     rel(fault);       fault = nullptr;
     rel(ccFault);     ccFault = nullptr;
@@ -535,7 +634,7 @@ IOReturn WTLWirelessNative::newUserClient(task_t task, void *securityID, UInt32 
 
 int WTLWirelessNative::isCommandProhibited(int cmd) {
     nativeCall(this, 'I', (uint32_t)cmd);
-    if (commandAllowed(cmd)) return 0;
+    if (commandAllowed(cmd) || (awdlOn && awdlCommandAllowed(cmd))) return 0;
     if (cmd == 0x1cd && chipInfo.he) return 0;              // Z1b: WCL_ULOFDMA_STATE, sent by WCL11axManager once 11ax is announced
 #if !defined(MTK_ABI_SEQUOIA)
     if (cmd == 0x1c1 && sixLevel() >= 1) return 0;          // M7 6G: WCL_CHANNELS_INFO (WTLWirelessNativeReq.cpp)
@@ -562,13 +661,66 @@ IO80211SkywalkInterface *WTLWirelessNative::getPrimarySkywalkInterface() {
     return iface;
 }
 
+// Review H5: one creation path for awdl0. IO80211Controller::createVirtualInterface (25G332/25G342) builds only role 7
+// (softAP) and returns null for everything else; say so explicitly for role 6, which only createAwdlInterface makes
+// (started, stored in awdl, stopped by dropAwdl). Other roles keep the Family's behaviour.
 IO80211VirtualInterface *WTLWirelessNative::createVirtualInterface(ether_addr *addr, uint32_t role) {
+    if (role == WTLWirelessNativeAwdl::kRole) {
+        nativeTrace(this, "ctl:createVirtualInterface role 6 refused (awdl0 comes from VIRTUAL_IF_CREATE)");
+        return nullptr;
+    }
     return super::createVirtualInterface(addr, role);
 }
 
 // Mirrors AppleBCMWLANCore::createProxInterface (25G342): alloc + IO80211VirtualInterface::init(role=6, "awdl") +
 // attach + RegistrationInfo (+0x30="awdl", +0x38=0, +0x3c=0x40, +0x40=4, +0x108=mac) + startWithInfo -> copy BSD name
 // into data+0x10 (16 bytes).
+IOReturn WTLWirelessNative::createAwdlInterface(apple80211_virt_if_create_data *data) {
+    if (!awdlOn || !data) return kIOReturnUnsupported;
+    uint8_t *raw = (uint8_t *)data;
+    if (awdl) {
+        bzero(raw + 0x10, 16);
+        strlcpy((char *)(raw + 0x10), awdl->bsdName(), 16);
+        return kIOReturnSuccess;
+    }
+    uint8_t m[6];
+    memcpy(m, raw + 4, 6);
+    if (!(m[0] | m[1] | m[2] | m[3] | m[4] | m[5])) {
+        memcpy(m, mac, 6);
+        m[0] |= 0x02;
+        m[5] ^= 0x01;
+    }
+    WTLWirelessNativeAwdl *a = WTLWirelessNativeAwdl::withController(this, m);
+    nativeTrace(this, "awdl:withController=%s", a ? "ok" : "null");
+    if (!a) return kIOReturnNoMemory;
+
+    uint8_t block[0x130];
+    bzero(block, sizeof(block));
+    IOSkywalkEthernetInterface::RegistrationInfo *info = (IOSkywalkEthernetInterface::RegistrationInfo *)block;
+    a->initRegistrationInfo(info, 1, 0x130);
+    put<uint32_t>(block, 0x0c, 3);
+    put<uint32_t>(block, 0x14, 2);
+    put<uint32_t>(block, 0x24, 0x80);
+    put<uint32_t>(block, 0x28, 0x80);
+    const char *prefix = "awdl";
+    put<const char *>(block, 0x30, prefix);
+    put<uint32_t>(block, 0x38, 0);
+    put<uint16_t>(block, 0x3c, 0x40);
+    put<uint32_t>(block, 0x40, 4);
+    memcpy(block + 0x108, m, 6);
+
+    if (!a->startWithInfo(this, info)) {
+        nativeTrace(this, "awdl:startWithInfo failed");
+        a->detach(this);
+        a->release();
+        return kIOReturnError;
+    }
+    awdl = a;
+    bzero(raw + 0x10, 16);
+    strlcpy((char *)(raw + 0x10), a->bsdName(), 16);
+    nativeTrace(this, "awdl:created %s", (const char *)(raw + 0x10));
+    return kIOReturnSuccess;
+}
 
 IOReturn WTLWirelessNative::handleCardSpecific(IO80211SkywalkInterface *, unsigned long cmd, void *, bool set) {
     nativeCall(this, 'H', (uint32_t)cmd | (set ? 0x80000000u : 0));
@@ -642,8 +794,13 @@ IOReturn WTLWirelessNative::getCARD_CAPABILITIES(IO80211SkywalkInterface *, appl
         if (!capsCalls++) capsFirstMs = t;
         capsLastMs = t;
         if (d[0x15] & 0x80) capsHe++;
-        capsCaller = 0;
+        const uint8_t *ref = mtk_guard_follow((const uint8_t *)(uintptr_t)&mtkSymSendToBpfTapCtl);
+        capsCaller = (int64_t)((intptr_t)__builtin_return_address(0) - (intptr_t)ref);
         heDiagPublish();
+    }
+    if (awdlOn) {
+        d[0x08] |= 0x01;   // capabilities[4] bit 0 = bit 32 ("AWDL")
+        d[0x0b] |= 0x02;   // capabilities[7] bit 1 = bit 57 ("supportsDualBand")
     }
     if (!capsTraced) {
         capsTraced = true;

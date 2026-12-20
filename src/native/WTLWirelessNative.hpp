@@ -24,6 +24,7 @@
 #include <IOKit/IOTimerEventSource.h>
 
 class WTLWirelessNativeIf;
+class WTLWirelessNativeAwdl;
 struct apple80211_virt_if_create_data;
 
 class WTLWirelessNative : public IO80211Controller {
@@ -59,13 +60,17 @@ public:
     IOReturn setGET_DEBUG_INFO(IO80211SkywalkInterface *i, apple80211_debug_command *d) override;
     IO80211SkywalkInterface *getPrimarySkywalkInterface() override;
     IO80211VirtualInterface *createVirtualInterface(ether_addr *addr, uint32_t role) override;
+    IOReturn createAwdlInterface(apple80211_virt_if_create_data *data);
+    bool awdlFamilyVerified(char *why, size_t n);
+    bool awdlEnabled() const { return awdlOn; }
 
     // for the interface
     const mtk_core_ops_v3 *coreOps() const { return ops; }
     const mtk_core_ops_v4 *coreOps4() const { return ops4; }   // null on a v3 core (0.10.0): no set_mac
     const mtk_core_ops_v5 *coreOps5() const { return ops5; }   // null before core 0.12.1: no rate details, no country
     const mtk_core_ops_v6 *coreOps6() const { return ops6; }   // null before core 0.13.0: no chip info, no channel bands
-    const mtk_core_ops_v7 *coreOps7() const { return ops7; }   // null before M7 6G: no band in scan results, no 6 GHz
+    const mtk_core_ops_v7 *coreOps7() const { return ops7; }   // null before AWDL Phase 2 core: no raw AWDL RX/TX/ROC
+    const mtk_core_ops_v8 *coreOps8() const { return ops8; }   // null before M7 6G: no band in scan results, no 6 GHz
     // M7 6G: the core's 6 GHz mode now (0 off / no 6 GHz hardware or firmware, 1 scan and show, 2 join allowed); *info when given
     uint8_t sixLevel(mtk_sixg_info *info = nullptr) const;
     bool sixConfigured() const;                  // R3 H2: mtk6g >= 1 in the core, whether or not the firmware reported 6 GHz yet
@@ -74,6 +79,7 @@ public:
     IOWorkLoop *coreLoop() const { return provLoop; }
     const uint8_t *stationAddress() const { return mac; }
     void noteWclReadyPosted();                 // Z1b2: the interface posted 0x37 + 0x31 (WCL "firmware loaded")
+    bool awdlDatapathUp() const;               // Z1b3: awdl0 exists and its data path is enabled
     void wclReadyDiagPublish();                // Z1b3: MtkNativeWclReadyDiag (mode, requests, posts, deferred, dropped)
 
 private:
@@ -83,12 +89,14 @@ private:
     void startCapturePipes(IOService *owner);   // after the interface bound the core: CCDataPipe::start creates the notify timer
     bool makeInterface();
     void dropInterface();
+    void dropAwdl();
 
     const mtk_core_ops_v3 *ops = nullptr;
     const mtk_core_ops_v4 *ops4 = nullptr;
     const mtk_core_ops_v5 *ops5 = nullptr;
     const mtk_core_ops_v6 *ops6 = nullptr;
     const mtk_core_ops_v7 *ops7 = nullptr;
+    const mtk_core_ops_v8 *ops8 = nullptr;
     mtk_chip_info chipInfo = {};
     void *core = nullptr;
     IOWorkLoop *provLoop = nullptr;         // the core's work loop (retained)
@@ -102,6 +110,8 @@ private:
     CCFaultReporter *ccFault = nullptr;
     IO80211FaultReporter *fault = nullptr;
     WTLWirelessNativeIf *iface = nullptr;
+    WTLWirelessNativeAwdl *awdl = nullptr;
+    bool awdlOn = false;
     bool saeCaps = false;                      // M7 O5.2c: mtksae=1 (Tahoe): announce PMF, WPA3-SAE and SAE H2E
     uint8_t mac[6] = {};
     uint32_t powerState = 0;                // what userland last set (apple80211_power_data +8)

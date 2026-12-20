@@ -134,7 +134,7 @@ bool WTLWirelessNativeIf::startWithInfo(WTLWirelessNative *controller, IOSkywalk
     ops4 = controller->coreOps4();
     ops5 = controller->coreOps5();
     ops6 = controller->coreOps6();
-    ops7 = controller->coreOps7();
+    ops8 = controller->coreOps8();
     core = controller->coreHandle();
     coreLoop = controller->coreLoop();
     if (coreLoop) coreLoop->retain();

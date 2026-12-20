@@ -6,6 +6,7 @@
 // decision stays on the primary channel (not the 160 MHz center).
 #include "../src/core/MtkHe.h"
 #include "../src/core/MtkHe160.h"
+#include "../src/core/MtkAwdlLink.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -155,6 +156,12 @@ int main(void) {
     CHECK(mtk_he_kbps(11, 2, 2, 0) == 1200800);                                          // 80 MHz unchanged
     CHECK(mtk_he_kbps(11, 2, 7, 0) == 2402000);                                          // wider codes clamp to 160
 
+    // --- AWDL: home is the primary channel, the 160 MHz center does not matter
+    uint16_t sta = mtk_awdl_ch_key(MTK_AWDL_BAND_5G, 36);
+    CHECK(mtk_awdl_is_home(5, mtk_awdl_ch_key(MTK_AWDL_BAND_5G, 36), sta));
+    CHECK(!mtk_awdl_is_home(5, mtk_awdl_ch_key(MTK_AWDL_BAND_5G, 44), sta));              // inside the 160 block: still a ROC
+    CHECK(!mtk_awdl_is_home(5, mtk_awdl_ch_key(MTK_AWDL_BAND_5G, 149), sta));
+    CHECK(!mtk_awdl_is_home(5, mtk_awdl_ch_key(MTK_AWDL_BAND_5G, 50), sta));              // the center is no channel to stay on
 
     // R3 H5: 160 MHz signalled through HT Operation CCFS2 (VHT Operation width 1, CCFS1 0) with Extended NSS BW in VHT Capabilities
     {

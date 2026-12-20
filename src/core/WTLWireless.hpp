@@ -34,6 +34,7 @@
 #include "MtkSupp.h"
 #include "MtkSae.h"
 #include "MtkSuper.h"
+#include "MtkAwdl.h"
 #include "MtkHe.h"
 #include "MtkHe160.h"
 #include "MtkReg.h"
@@ -325,8 +326,105 @@ private:
     static const mtk_core_ops_v5 kOpsV5;
     static const mtk_core_ops_v6 kOpsV6;
     static const mtk_core_ops_v7 kOpsV7;
+    static const mtk_core_ops_v8 kOpsV8;
     static int opGetSixg(void *core, mtk_sixg_info *out);
-    uint32_t rxBadWhy[8] = {};
+    static int opAwdlSetRxCb(void *core, mtk_awdl_rx_cb cb, void *ctx, const uint8_t bssid[6]);
+    static int opAwdlSetRxFilter(void *core, int enable);
+    static int opAwdlRoc(void *core, uint16_t channel, uint32_t duration_ms);
+    static int opAwdlTxRaw(void *core, const uint8_t *frame, uint32_t len, uint8_t subtype);
+    static int opAwdlSetOwnMac(void *core, const uint8_t mac[6]);
+    int awdlDevInfo(bool enable);
+    uint8_t awdlOwnMac[6] = {};
+    bool awdlOwnMacOn = false;
+    void awdlRocAbort();
+    void awdlSetSniffer(bool enable);
+    mtk_awdl_rx_cb awdlRxCb = nullptr;
+    void *awdlRxCtx = nullptr;
+    uint8_t awdlBssid[6] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
+    uint32_t awdlRxFrames = 0, awdlRxActionAny = 0, awdlTxFrames = 0, awdlLastRocTick = 0;
+    uint32_t awdlTxWinTick = 0, awdlTxWinBase = 0, awdlTxBackoffUntil = 0;
+    uint32_t awdlRocCount = 0, awdlRocWinTick = 0, awdlRocWinBase = 0, awdlRocBackoffUntil = 0;
+    uint32_t awdlRocDeadline = 0, awdlRocDurMs = 0, awdlRocAborts = 0, awdlFilterJoinGen = 0, awdlSavedRfcr = 0;
+    // M7 AWDL diagnostics (items 1 + 2): ROC grant status (0 = granted, as the join path assumes), refused grants, queue depth,
+    // and what the TX status path sees for AWDL unicast data (any WCID, format skips)
+    bool awdlRocStatusCheck = false;               // boot-arg mtkawdlrocst=1: a grant with status != 0 is not a grant
+    bool awdlRateCtrl = false;                     // boot-arg mtkawdlrate=1: HT20 2SS + FW rate control on AWDL_WCID (instead of 6 Mb/s)
+    uint32_t awdlRocBw = 20;                       // boot-arg mtkawdlbw=80: request 80 MHz ROC on 5 GHz AWDL channels (default 20)
+    uint32_t awdlRocRefused = 0, awdlRocStatusLast = 0, awdlPendPeak = 0, awdlPendSentStale = 0, awdlPendAbortDrop = 0;
+    // AWDL unicast peer WCID (mtkawdlfix 0x400000): real STA_REC on AWDL_WCID (2) for 802.11 ACK / HW retry / TXS
+    bool awdlEnsurePeerWcid(const uint8_t peerMac[6]);
+    void awdlResetPeerWcid();
+    uint8_t awdlPeerWcidMac[6] = {};
+    bool awdlPeerWcidUp = false;
+    uint32_t awdlPeerWcidAdds = 0, awdlPeerWcidFails = 0;
+    int32_t awdlPeerWcidLastRc = 0;
+    // ADDBA declines for AWDL peers (mtkawdlfix 0x200000): requests queued by the RX path, answered from the tick
+    uint8_t awdlBaDeclQ[4][33] = {};
+    uint8_t awdlBaDeclHead = 0, awdlBaDeclTail = 0;
+    uint32_t awdlBaDeclSent = 0, awdlBaDeclFail = 0, awdlBaDeclDrop = 0;
+    uint32_t rxBadWhy[8] = {}, awdlRxData = 0, awdlRxMgmt = 0, awdlRxSz[3] = {}, awdlRxRetry = 0, awdlRxBaAct = 0;
+    uint32_t awdlFcs2g = 0, awdlFcs5g = 0, awdlFcsBig = 0, awdlFcsLastLen = 0, awdlFcsLastRxd[4] = {}, awdlFcsLastPrxv[2] = {}; uint16_t awdlFcsLastCh = 0;   // item 3: why RX frames are dropped as bad; AWDL frames by type
+    uint32_t txsOtherWcid = 0, txsOtherLast = 0, txsFmtSkip = 0, txsBmcSeen = 0, txsOtherErr = 0, txsOtherTries = 0, txsOtherRate = 0;
+    uint32_t awdlRocReqTick = 0, awdlRocGrants = 0, awdlRocSwitches = 0, awdlFixMask = MTK_AWDL_FIX_ALL;   // mtkawdlfix; grant latency = grant tick - request tick (1 ms ticks)
+    bool awdlOnHome = false;          // AWDL slot on the STA channel (HOMECH): AWDL frames go out without a ROC
+    uint16_t awdlRocCh = 0;
+    uint8_t awdlRocTok = 0, awdlRocSeq = 0;
+    uint32_t awdlRocEvShort = 0, awdlRocEvInact = 0, awdlRocEvTokMis = 0;
+    uint8_t awdlRocEvLastTok = 0, awdlRocEvWantTok = 0, awdlRocEvLastTag = 0, awdlRocEvLastSt = 0;
+    // Review fixes 2026-12-09 (mtkawdlfix FIXOFF_* bits, MtkAwdl.h): the active ROC is a pre-tune whose slot has not begun
+    // (M3), frames refused during it, ROC events with another TLV tag / a repeated grant (minor 6), aborts sent after an
+    // acquire timeout (minor 5)
+    bool awdlRocPretune = false;
+    uint32_t awdlPretuneTxHeld = 0, awdlRocEvOtherTag = 0, awdlRocEvDup = 0, awdlRocAcqAborts = 0;
+    uint16_t awdlRocEvOtherTagLast = 0;
+    // M4c: station TX waits only while the AWDL ROC is granted (radio off channel); FIXOFF_INFRA: while any ROC is active
+    bool awdlStaTxHeld() const {
+        return mtk_awdl_sta_tx_hold(!(awdlFixMask & MTK_AWDL_FIXOFF_INFRA), awdlRocActive, awdlRocGranted) != 0;
+    }
+    static const uint32_t AWDL_PEND_Q = 16;
+    struct AwdlPendFrame { uint32_t len; uint8_t sub; uint8_t bytes[1900]; };
+    AwdlPendFrame *awdlPendQ = nullptr;
+    uint32_t awdlPendHead = 0, awdlPendTail = 0;
+    bool awdlBootArgsRead = false, awdlRocAllowed = true, awdlTxAllowed = true, awdlSniffAllowed = true;
+    bool awdlRocActive = false, awdlRocGranted = false, awdlRfcrSaved = false, awdlSniffOn = false, awdlSniffLogged = false;
+    bool awdlRxFilterOn = false;      // awdl_set_rxfilter(1) is in force (until awdl_set_rxfilter(0))
+    uint32_t awdlRfcrReapplies = 0, awdlRoc6gRefused = 0;
+    // K4: lost TX tokens of AWDL frames (tagged per ring slot) feed the breaker; STA losses do not
+    bool txAwdl[1024] = {};                    // slot holds an AWDL frame (same size as txBusy)
+    bool txTagAwdl = false;                    // the next txQueue is an AWDL frame
+    bool awdlBrkReady = false;
+    uint32_t awdlTxLost = 0, awdlPendBrkDrop = 0;
+    mtk_awdl_breaker awdlBrk = {};
+    void txLost(uint16_t slot);
+    bool awdlBrkOpen();
+    void awdlBrkReport(const char *why, uint32_t ms);
+    bool awdlBaseUp = false;                   // K2 stage 1: BSS 0 base for AWDL without an association
+    bool awdlStaOff = false;                   // boot-arg mtkawdlstaoff=1 (test): never join
+    uint32_t awdlStaOffRefused = 0;
+    uint32_t awdlBaseBuilds = 0;
+    bool awdlBaseEnsure();
+    // K3: hardware RX age of the AWDL frame being handed to awdlRxCb (MTK_AWDL_AGE_NONE outside / unknown)
+    uint32_t awdlRxAge = 0xffffffffu, awdlRxNoG2 = 0, awdlRxAgeBad = 0, awdlRxAgeOk = 0, awdlRxAgeMax = 0;
+    // K3 fix (Track G): RXD clock calibrated against the host clock (MtkAwdlLink.h mtk_awdl_rxcal), source choice
+    // (boot-arg mtkawdlk3src: 0 auto = LPON if plausible else calibrated, 1 LPON only, 2 calibrated only), diagnostics
+    struct mtk_awdl_rxcal awdlRxCal = {};
+    uint32_t awdlK3Src = 0, awdlRxG2 = 0, awdlRxAgeCal = 0, awdlRxAgeCalMax = 0, awdlRxBandNot0 = 0;
+    uint32_t awdlLponPrev = 0, awdlLponPrevHost = 0, awdlLponOddRate = 0;
+    int32_t awdlLponLastD = 0;
+    bool awdlLponPrevValid = false;
+    uint64_t lponTsf();
+    uint8_t lponSrc = 0;   // UTTR pair of the last lponTsf: 3 = 0x360 (connac3), 1 = 0x080 (connac2), 0 = both read 0
+    uint32_t awdlRxAgeOf(const uint8_t *p, uint32_t len, uint32_t rxd1);
+    static uint32_t opAwdlRxAge(void *core);
+    static int opAwdlGetTsf(void *core, uint64_t *tsf);
+    // The station channel as a channel key (MtkAwdlLink.h). M7 6G: the band of the target, so a 6 GHz station on channel
+    // 149 is never "home" for AWDL's 5 GHz channel 149.
+    uint16_t tgtChKey() const {
+        return mtk_awdl_ch_key(tgtBand == MTK_SIXB_6G ? MTK_AWDL_BAND_6G : tgtCh > 14 ? MTK_AWDL_BAND_5G : MTK_AWDL_BAND_2G, tgtCh);
+    }
+    void awdlReadBootArgs();
+    int awdlRxFilterApply(bool reapply);
+    void awdlRxFilterOnJoin();
     static int opGetChipInfo(void *core, mtk_chip_info *out);
     static int opGetChannels2(void *core, mtk_chan *list, uint32_t max, uint32_t *count);
     static int opGetLinkChan(void *core, mtk_chan *out);
@@ -437,6 +535,7 @@ private:
     // answer scan requests from the BSS cache instead (T2 2026-12-04: 245 refused AWDL frames, mDNS answers expired)
     uint32_t awdlPeerRxTick = 0, scansDeferred = 0;
     static uint32_t lastRcpiWord;   // P-RXV word 3 of the last frame rxRssi saw (RCPI per chain), for the AWDL RX trace
+    bool awdlDefersScan() const;
     uint8_t scanSeq = 0;
     uint8_t devBand = 0;                       // MTK_Q_BAND_IDX chips: band_idx of the DEV_INFO record (0 2.4 GHz, 1 5 and 6 GHz)
     bool userScanPending = false;              // a userspace scan: the auto-open fallback waits for its outcome

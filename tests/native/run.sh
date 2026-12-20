@@ -8,6 +8,8 @@ OUT=../out/tests; [ -d ../../src/native ] && OUT=../../out/tests   # beside the 
 mkdir -p "$OUT"
 clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined chanspec_test.c -o "$OUT/chanspec_test"
 "$OUT/chanspec_test"
+clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined awdl_guard_test.c -o "$OUT/awdl_guard_test"
+"$OUT/awdl_guard_test"
 clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined wclready_test.c -o "$OUT/wclready_test"
 "$OUT/wclready_test"
 clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined reject_test.c -o "$OUT/reject_test"

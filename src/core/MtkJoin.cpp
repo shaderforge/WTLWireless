@@ -697,6 +697,7 @@ void WTLWireless::sendAssoc() {
 // Start joining the cached BSS idx: copy it into tgt*, prepare the firmware records, ask for the channel
 bool WTLWireless::joinStart(int idx) {
     if (idx < 0 || idx >= nBss || fwDead || joinState != 0) return false;
+    if (awdlRocActive) awdlRocAbort();          // K2 stage 1: an AWDL ROC while idle; the join takes the radio
     const MtkBss &b = bss[idx];
     memcpy(tgtBssid, b.bssid, 6);
     tgtCh = b.ch;
@@ -996,6 +997,7 @@ void WTLWireless::joinUp() {
     rejoinPending = false;
     cmResult(MTK_JOIN_OK);
     reportLink();
+    awdlRxFilterOnJoin();
     if (sixActive) {
         sixJoinOk++;
         sixMcuStrikes = 0;
@@ -1036,6 +1038,8 @@ void WTLWireless::joinFail(uint32_t result) {
 // Leave the AP: deauthenticate when asked (reason != 0 and still associated), forget keys and sessions, remove
 // the firmware records (best effort), back to idle. Never called from the RX path (the tick does it).
 void WTLWireless::joinTeardown(uint16_t reason) {
+    awdlRocAbort();
+    awdlOnHome = false;                         // no station channel any more (matters with mtkawdlfix 0x40000)
     uint8_t prev = joinState;
     if (reason && linkUp) {
         uint8_t f[26];
@@ -1196,6 +1200,7 @@ void WTLWireless::cmService() {
         return;
     }
     if (joinState != 0) return;
+    if (awdlStaOff) return;                                      // mtkawdlstaoff=1: no joins, no join scans
     if (!scanEverDone) { scanWanted = true; return; }
     if ((int32_t)(ticks - rejoinAt) < 0) return;                 // backoff after a failure or a loss
     bool userScanRecent = userScanDoneAt && ticks - userScanDoneAt < CM_USER_SCAN_GRACE_TICKS;
@@ -1260,6 +1265,7 @@ int WTLWireless::coreJoin(const mtk_join_params *p, bool fromFrontEnd) {
     const mtk_join_sae *js = isSae ? reinterpret_cast<const mtk_join_sae *>(p) : nullptr;
     if (js && (js->pw_len < 1 || js->pw_len > 64)) return -1;
     if (fwDead || !timer) return -2;
+    if (awdlStaOff) { setNum("MtkAwdlStaOffJoinRefused", ++awdlStaOffRefused); return -2; }
     bool hasPmk = p->key_type == MTK_KEY_PMK;
     // WPA3 only: WCL's transition-disable bits (MTK_SAE_F_NO_PSK), or a transition disable KDE we saw for this SSID (R1 H6)
     bool jsNoPsk = js && ((js->flags & MTK_SAE_F_NO_PSK) || tdFor(p->ssid, p->ssid_len));

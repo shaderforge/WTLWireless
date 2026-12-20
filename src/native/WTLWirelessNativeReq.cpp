@@ -330,7 +330,7 @@ bool WTLWirelessNativeIf::sixChannelsShown() const {
 #if defined(MTK_ABI_SEQUOIA)
     return false;
 #else
-    return ops7 && ctl && ctl->sixLevel() >= 1;
+    return ops8 && ctl && ctl->sixLevel() >= 1;
 #endif
 }
 
@@ -341,7 +341,7 @@ bool WTLWirelessNativeIf::sixChannelsShown() const {
 IOReturn WTLWirelessNativeIf::getWCL_CHANNELS_INFO(apple80211ChannelInfo *d) {
     nativeCall(ctl, 'S', 530);
     if (!d) return kIOReturnBadArgument;
-    if (!ops6 || !ops7 || !core) return kIOReturnUnsupported;
+    if (!ops6 || !ops8 || !core) return kIOReturnUnsupported;
     mtk_sixg_info si;
     const bool six = ctl->sixLevel(&si) >= 1;
     mtk_chan list[MTK_SUPCH_MAX];
@@ -485,7 +485,7 @@ void WTLWirelessNativeIf::deliverScanResults() {
         const mtk_bss_info &b = bssSnap[i];
         if (!b.channel || b.age_ms > 60000) continue;                                        // not heard in the last minute
         if (wantLen && (b.ssid_len != wantLen || memcmp(b.ssid, want, wantLen))) continue;
-        const bool six = ops7 && b.band == MTK_CHAN_6G;
+        const bool six = ops8 && b.band == MTK_CHAN_6G;
         if (six && !show6) { six6Hidden++; continue; }                                         // M7 6G: never on Sequoia / mtk6g=0
         if (six) six6Posted++;
         buildBeacon(beaconMsg, b, ctl->chip().max_bw >= MTK_BW_160, six);   // O5.2a: 160 MHz BSSs shown as such with mtk160=1
@@ -718,7 +718,7 @@ IOReturn WTLWirelessNativeIf::getWCL_BSS_INFO(apple80211_beacon_msg *d) {
     mtk_chan lc;
     const bool lk = linkChan(&lc);
     buildBeacon(beaconMsg, *curBss, lk && lc.bw >= MTK_BW_160,   // O5.2a: 160 only while the link is (fallback: 80)
-                ops7 && curBss->band == MTK_CHAN_6G);             // M7 6G
+                ops8 && curBss->band == MTK_CHAN_6G);             // M7 6G
     memcpy(d, beaconMsg, kBeaconHeader + load<uint32_t>(beaconMsg, 0));
     if (bssInfoTraced++ < 4) nativeTrace(ctl, "wcl:bss info answered ch=%u ssidLen=%u ie=%u", curBss->channel, curBss->ssid_len, curBss->ie_len);
     return kIOReturnSuccess;
@@ -967,7 +967,7 @@ void WTLWirelessNativeIf::serviceJoin() {
 // mode 2 also keeps a request pending while awdl0's data path is up and posts it once awdl0 is down.
 void WTLWirelessNativeIf::serviceWclReady() {
     int pending = __atomic_load_n(&wclReadyPending, __ATOMIC_ACQUIRE);
-    bool awdlUp = false;
+    bool awdlUp = pending && ctl && ctl->awdlDatapathUp();
     switch (mtk_wclr_decide(wclReadyEnabled ? wclReadyMode : MTK_WCLR_MODE_OFF, pending, wclReadyPosts, awdlUp)) {
     case MTK_WCLR_POST:
         if (!__atomic_exchange_n(&wclReadyPending, false, __ATOMIC_ACQ_REL)) return;
@@ -997,7 +997,7 @@ void WTLWirelessNativeIf::serviceWclReady() {
 // sets the country it has (equal to the core's now, so it does not request another reload).
 void WTLWirelessNativeIf::serviceWclCountry() {
     int pending = __atomic_load_n(&wclCcPending, __ATOMIC_ACQUIRE);
-    bool awdlUp = false;
+    bool awdlUp = pending && ctl && ctl->awdlDatapathUp();
     switch (mtk_wclr_decide_cc(wclCcEnabled, pending, wclCcPosts, awdlUp)) {
     case MTK_WCLR_POST:
         if (!__atomic_exchange_n(&wclCcPending, false, __ATOMIC_ACQ_REL)) return;
@@ -1032,7 +1032,7 @@ void WTLWirelessNativeIf::postWclReady() {   // serviceWclReady has already clea
     // Z1b3: counted (and the country hold started) before the events: WCL may run its firmware-loaded chain, SET 0x33
     // included, inside postEvent
     wclReadyPosts++;
-    
+    if (ctl && ctl->awdlDatapathUp()) wclReadyAwdlUpPosts++;
     if (ctl) ctl->noteWclReadyPosted();
     postEvent(0x37, avail, sizeof(avail));
     uint32_t complete = 1;
@@ -1058,6 +1058,10 @@ IOReturn WTLWirelessNativeIf::setDBRG_ENTROPY(apple80211_drbg_entropy *d) { nati
 
 IOReturn WTLWirelessNativeIf::setVIRTUAL_IF_CREATE(apple80211_virt_if_create_data *d) {
     nativeCall(ctl, 'S', MTK_SLOT(558, 558));
+    if (!d || !ctl || !ctl->awdlEnabled()) return kIOReturnUnsupported;
+    uint32_t role = 0;
+    memcpy(&role, (const uint8_t *)d + 0x0c, sizeof(role));
+    if (role == 6) return ctl->createAwdlInterface(d);
     return kIOReturnUnsupported;
 }
 

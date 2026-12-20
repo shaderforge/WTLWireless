@@ -145,10 +145,49 @@ void WTLWireless::noteEvent(const uint8_t *p, uint32_t len) {
     if (len < 44) { evShort++; return; }
     evCount[p[36]]++;
     if (p[36] == EVENT_SCAN_DONE) scanDone = true;
-    if (p[36] == 0x27 && len >= 55) {         // MCU_UNI_EVENT_ROC grant: TLV at 48 {tag, len, bss_idx, tokenid, status}
-        rocTok = p[53];
-        rocStatus = p[54];
-        rocGrant = true;
+    if (p[36] == 0x27) {
+        if (len < 55) {
+            awdlRocEvShort++;
+        } else {         // MCU_UNI_EVENT_ROC grant: TLV at 48 {tag, len, bss_idx, tokenid, status}
+            rocTok = p[53];
+            rocStatus = p[54];
+            rocGrant = true;
+            if (awdlRocActive && p[53] == awdlRocTok && p[54] != 0) {
+                awdlRocRefused++;
+                awdlRocStatusLast = p[54];
+                if (awdlRocRefused == 1 || (awdlRocRefused & 15) == 0) {
+                    setNum("MtkAwdlRocRefused", awdlRocRefused);
+                    setNum("MtkAwdlRocStatusLast", awdlRocStatusLast);
+                }
+            }
+            uint16_t tag = (uint16_t)(p[48] | (p[49] << 8));
+            bool rocEvFix = !(awdlFixMask & MTK_AWDL_FIXOFF_ROCEV);
+            if (awdlRocActive && p[53] == awdlRocTok && awdlRocStatusCheck && p[54] != 0) {
+                // not granted
+            } else if (awdlRocActive && p[53] == awdlRocTok && !mtk_awdl_roc_ev_is_grant(rocEvFix, tag, awdlRocGranted)) {
+                // minor 6: our token, but not the first UNI_EVENT_ROC_GRANT (another tag, or a repeat): no grant, the
+                // deadline stays (before, an expiry event extended the ROC by its whole duration)
+                if (tag != MTK_AWDL_ROC_EV_GRANT) { awdlRocEvOtherTag++; awdlRocEvOtherTagLast = tag; }
+                else awdlRocEvDup++;
+            } else if (awdlRocActive && p[53] == awdlRocTok) {
+                awdlRocGranted = true;
+                awdlRocDeadline = ticks + awdlRocDurMs;
+                awdlRocGrants++;
+                if (awdlRocGrants == 1 || (awdlRocGrants & 15) == 0) {
+                    setNum("MtkAwdlRocGrants", awdlRocGrants);
+                    setNum("MtkAwdlRocGrantMs", ticks - awdlRocReqTick);
+                    setNum("MtkAwdlRocSwitches", awdlRocSwitches);
+                }
+            } else if (!awdlRocActive) {
+                awdlRocEvInact++;
+                awdlRocEvLastTok = p[53]; awdlRocEvWantTok = awdlRocTok;
+                awdlRocEvLastTag = p[48]; awdlRocEvLastSt = p[54];
+            } else {
+                awdlRocEvTokMis++;
+                awdlRocEvLastTok = p[53]; awdlRocEvWantTok = awdlRocTok;
+                awdlRocEvLastTag = p[48]; awdlRocEvLastSt = p[54];
+            }
+        }
     }
     if (evDumps < 4 && p[36] != 0x01) {       // 0x01 = command results, already counted
         char key[24], hex[3 * 64 + 1];
@@ -188,7 +227,7 @@ void WTLWireless::dispatchRx(const uint8_t *p, uint32_t len) {
     case RX_FRAME:
         rxFrames++;
         noteMgmt(p, len);
-        if (linkUp || joinState >= 3) rxFrame(p, len);
+        if (linkUp || joinState >= 3 || awdlRxCb) rxFrame(p, len);
         else mtkParseFrame(p, len);
         break;
     case RX_TXS:
@@ -556,6 +595,7 @@ int WTLWireless::devInfo(bool enable) {
 // Everything after the firmware runs and before the first scan: NIC capability (MAC), EFUSE mode, MDP and band
 // init, the station interface, the US domain and power tables, RTS threshold and RX filter
 int WTLWireless::hwInit(bool keepMac) {
+    awdlBaseUp = false;                         // fresh firmware: no BSS 0 / WTBL state (K2 stage 1)
     static uint8_t ev[512];
     uint32_t evl = 0;
 
@@ -631,6 +671,7 @@ int WTLWireless::hwInit(bool keepMac) {
 
     // 4. station interface (mt76_connac_mcu_uni_add_dev, NL80211_IFTYPE_STATION)
     setNum("MtkW4DevInfo", (uint32_t)devInfo(true));
+    if (awdlOwnMacOn) setNum("MtkAwdlOwnMacRc", (uint32_t)awdlDevInfo(true));   // after a firmware reload
 
     // 5. channel domain of the country (US until macOS sets one), DFS channels passive
     domainStage();
@@ -682,6 +723,7 @@ int WTLWireless::domainStage() {
 // One firmware scan of every channel in the domain (mt7925_mcu_hw_scan): wildcard SSID, active where allowed.
 // Results arrive as beacons / probe responses on the data ring (bssNote), the end as event SCAN_DONE.
 int WTLWireless::scanStart() {
+    awdlRocAbort();
     static uint8_t sc[4 + 20 + 368 + 16 * MTK_SCAN_RNR_MAX + 136 + 12 + 8 + 64];   // R3 K5: room for 10 RNR BSSIDs and the IEs
     bzero(sc, sizeof(sc));
     uint8_t ch[48];
@@ -785,7 +827,23 @@ void WTLWireless::scanService() {
     }
     if (scanWanted && !fwDead && (joinState == 0 || joinState == 5)) {
         scanWanted = false;
+        if (awdlDefersScan()) {
+            sixScanWanted = false;
+            scansDeferred++;
+            setNum("MtkAwdlScanDeferred", scansDeferred);
+            if (userScanPending) { userScanPending = false; userScanDoneAt = ticks; }
+            if (feScanDone && fe.ctx) feScanDone(fe.ctx, 0, (uint32_t)nBss);   // the front end serves its BSS cache
+            return;
+        }
         scanStart();
     }
 }
 
+bool WTLWireless::awdlDefersScan() const {
+    bool idleOk = awdlStaOff && joinState == 0;                  // mtkawdlstaoff=1: no station to keep fresh
+    bool need6g = sixScanWanted && sixHw() && !lastScanHad6g;
+    return mtk_awdl_defer_scan((awdlFixMask & 0x400u) != 0, awdlRxCb != nullptr,
+                               joinState == 5 || idleOk, scanEverDone, need6g,
+                               ticks, scanFinishedAt, awdlPeerRxTick,
+                               (awdlFixMask & MTK_AWDL_FIXOFF_INFRA) != 0) != 0;   // M4b: idle defer only with FIXOFF_INFRA
+}

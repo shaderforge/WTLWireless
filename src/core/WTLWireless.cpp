@@ -139,6 +139,12 @@ bool WTLWireless::start(IOService *provider) {
     uint32_t stallSec = 8;
     if (OSNumber *n = OSDynamicCast(OSNumber, getProperty("MtkStallSec"))) stallSec = n->unsigned32BitValue();
     PE_parse_boot_argn("mtkstall", &stallSec, sizeof(stallSec));
+    // Test switch for the AWDL single-channel test without a station (slot 4, with mtkawdlfix 0x40000): the core never
+    // joins (no auto join, opJoin refused) and defers scans while an AWDL peer is heard. Off by default.
+    uint32_t staOff = 0;
+    PE_parse_boot_argn("mtkawdlstaoff", &staOff, sizeof(staOff));
+    awdlStaOff = staOff != 0;
+    if (awdlStaOff) setNum("MtkAwdlStaOff", 1);
     if (stallSec > 600) stallSec = 600;
     mtk_super_init(&super, stallSec * 1000);
     setNum("MtkStallSec", stallSec);
@@ -151,6 +157,7 @@ bool WTLWireless::start(IOService *provider) {
     uint32_t regArg = 1;
     if (PE_parse_boot_argn("mtkregdb", &regArg, sizeof(regArg))) regDb = regArg != 0;
     regArg = 1;
+    if (PE_parse_boot_argn("mtkcountryawdl", &regArg, sizeof(regArg))) countryAwdlDefer = regArg != 0;
     countryDiag();
     // M7 O5.2c: WPA3-Personal (SAE) and PMF, off unless the boot-arg says 1 (MtkWpa3.cpp)
     uint32_t saeBootArg = 0;
