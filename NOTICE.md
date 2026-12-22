@@ -84,7 +84,7 @@ binaries; that project targets macOS 15.
 
 ### mt7925-macos-wifi, branch `sequoia` (BSD-3-Clause-Clear)
 
-mt7925-macos-wifi, from https://github.com/thanhnndev/mt7925-macos-wifi (branch `sequoia`, commit 57c3435), by thanhnndev
+mt7925-macos-wifi, from https://github.com/thanhnndev/mt7925-macos (branch `sequoia`, commit 57c3435), by thanhnndev
 and contributors. Copyright (c) 2026 thanhnndev and contributors. Licence text in
 `LICENSES/BSD-3-Clause-Clear-mt7925-macos-wifi.txt`.
 
@@ -124,7 +124,7 @@ used on an MT7927 that was opted in.
 ## Design references (no code copied)
 - **itlwm** (https://github.com/OpenIntelWireless/itlwm, GPL-2.0): the idea of a Wi-Fi kext that
   shows up as a plain Ethernet device and does its own 802.11 handling instead of using IO80211Family.
-- **RealtekRTL8111** by Laura Müller (Mieze) (https://github.com/Mieze/RealtekRTL8111-OSX): the usual
+- **RealtekRTL8111** by Laura Müller (Mieze) (https://github.com/Mieze/RTL8111_driver_for_OS_X): the usual
   shape of an open-source IOEthernetController kext (own work loop, gated output queue, medium
   dictionary, link status), which `src/core/WTLWirelessEth.cpp` follows.
 - **hostap wpa_supplicant** (https://w1.fi/wpa_supplicant/, BSD): the handshake rules in `MtkSupp.h`.
