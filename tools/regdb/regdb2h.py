@@ -7,12 +7,18 @@
 # (freq_reg_info: the rule whose range holds the whole 20 MHz; none -> disabled): allowed, NO-IR (NO-IR / PASSIVE-SCAN /
 # NO-IBSS), radar (DFS). Power, NO-OUTDOOR, AUTO-BW and the band edges above 5.85 GHz do not matter for this list; the
 # firmware's CLC table carries the power. Only the derived bit masks go into the header, not db.txt.
+# M7 6G: the same for the 59 20 MHz channels of 6 GHz (1-233, 5950 + 5 * ch MHz; channel 2 is left out, as macOS's PSC table
+# does), plus the EIRP limit of the rule (dBm, rounded down) and NO-OUTDOOR (indoor only, LPI). Kept in a second table
+# (mtk_regdb6_pats, indexed per country by mtk_regdb_pat6[], same order as mtk_regdb_ccs) so the 2.4/5 GHz table stays
+# byte for byte what M7 O1.2 generated.
 # usage: regdb2h.py db.txt [commit] > src/core/MtkRegDb.h
-import hashlib, re, sys
+import hashlib, math, re, sys
 
 CH2 = list(range(1, 14))
 CH5 = [36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165]
 CHANS = [(c, 2407 + 5 * c) for c in CH2] + [(c, 5000 + 5 * c) for c in CH5]
+CH6 = list(range(1, 234, 4))
+CHANS6 = [(c, 5950 + 5 * c) for c in CH6]
 
 def parse(text):
     out, cur = {}, None
@@ -27,17 +33,43 @@ def parse(text):
             cur = None; continue
         if cur is None:
             continue
-        m = re.match(r'\s*\(\s*([\d.]+)\s*-\s*([\d.]+)\s*@\s*([\d.]+)\s*\)\s*,\s*\([^)]*\)\s*(?:,\s*(.*))?$', line)
+        m = re.match(r'\s*\(\s*([\d.]+)\s*-\s*([\d.]+)\s*@\s*([\d.]+)\s*\)\s*,\s*\(([^)]*)\)\s*(?:,\s*(.*))?$', line)
         if not m:
             continue
-        flags = {f.strip().split('=')[0] for f in (m.group(4) or '').split(',') if f.strip()}
-        out[cur].append((float(m.group(1)), float(m.group(2)), float(m.group(3)), flags))
+        flags = {f.strip().split('=')[0] for f in (m.group(5) or '').split(',') if f.strip()}
+        out[cur].append((float(m.group(1)), float(m.group(2)), float(m.group(3)), flags, power(m.group(4))))
     return out
+
+def power(txt):
+    # "(N)" dBm, "(N mW)" milliwatts; a second value (antenna gain, old syntax "(gain, eirp)") wins
+    v = [x.strip() for x in txt.split(',') if x.strip()]
+    if not v:
+        return 0
+    t = v[-1]
+    m = re.match(r'^([\d.]+)\s*mW$', t)
+    if m:
+        return int(math.floor(10 * math.log10(float(m.group(1))) + 1e-9))
+    m = re.match(r'^([\d.]+)$', t)
+    return int(math.floor(float(m.group(1)))) if m else 0
+
+def masks6(rules):
+    allow = noir = radar = 0
+    dbm, lpi = 0, 0
+    for i, (ch, f) in enumerate(CHANS6):
+        for lo, hi, bw, fl, pw in rules:
+            if lo <= f - 10 and f + 10 <= hi and bw >= 20:
+                allow |= 1 << i
+                if fl & {'NO-IR', 'PASSIVE-SCAN', 'NO-IBSS'}: noir |= 1 << i
+                if 'DFS' in fl: radar |= 1 << i
+                dbm = pw if not dbm else min(dbm, pw)
+                if 'NO-OUTDOOR' in fl: lpi = 1
+                break
+    return allow, noir, radar, dbm if allow else 0, lpi if allow else 0
 
 def masks(rules):
     allow = noir = radar = 0
     for i, (ch, f) in enumerate(CHANS):
-        for lo, hi, bw, fl in rules:
+        for lo, hi, bw, fl, _pw in rules:
             if lo <= f - 10 and f + 10 <= hi and bw >= 20:
                 allow |= 1 << i
                 if fl & {'NO-IR', 'PASSIVE-SCAN', 'NO-IBSS'}: noir |= 1 << i
@@ -49,6 +81,7 @@ def main():
     raw = open(sys.argv[1], 'rb').read()
     db = parse(raw.decode())
     pats, pidx, rows = [], {}, []
+    pats6, pidx6, rows6 = [], {}, []
     for cc in sorted(db):
         if cc == '00':
             continue                                  # the world rules stay the core's legacy table (MtkReg.h)
@@ -56,6 +89,10 @@ def main():
         if p not in pidx:
             pidx[p] = len(pats); pats.append(p)
         rows.append((cc, pidx[p]))
+        p6 = masks6(db[cc])
+        if p6 not in pidx6:
+            pidx6[p6] = len(pats6); pats6.append(p6)
+        rows6.append(pidx6[p6])
     o = []
     o.append('// <wtl> project: wtlwireless | file: src/core/MtkRegDb.h | author: watchthelight </wtl>')
     o.append('// SPDX-License-Identifier: ISC')
@@ -79,6 +116,18 @@ def main():
     o.append('static const struct mtk_regdb_cc mtk_regdb_ccs[%d] = {   // sorted' % len(rows))
     for i in range(0, len(rows), 6):
         o.append('    ' + ' '.join("{ {'%s', '%s'}, %d }," % (cc[0], cc[1], p) for cc, p in rows[i:i + 6]))
+    o.append('};')
+    o.append('// M7 6G: 20 MHz channels of 6 GHz; bit i of a mask = mtk_regdb6_ch[i]; dbm = EIRP limit of the rule, lpi = NO-OUTDOOR')
+    o.append('#define MTK_REGDB6_NCH %du' % len(CHANS6))
+    o.append('static const uint8_t mtk_regdb6_ch[MTK_REGDB6_NCH] = { %s };' % ', '.join(str(c) for c, _ in CHANS6))
+    o.append('struct mtk_regdb6_pat { uint64_t allow, noir, radar; int8_t dbm; uint8_t lpi; };')
+    o.append('static const struct mtk_regdb6_pat mtk_regdb6_pats[%d] = {' % len(pats6))
+    for a, n, r, d, l in pats6:
+        o.append('    { 0x%015xull, 0x%015xull, 0x%015xull, %d, %d },' % (a, n, r, d, l))
+    o.append('};')
+    o.append('static const uint8_t mtk_regdb_pat6[%d] = {   // per mtk_regdb_ccs entry' % len(rows6))
+    for i in range(0, len(rows6), 24):
+        o.append('    ' + ' '.join('%d,' % p for p in rows6[i:i + 24]))
     o.append('};')
     o.append('#endif')
     print('\n'.join(o))

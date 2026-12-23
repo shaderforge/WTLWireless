@@ -73,6 +73,17 @@ int main(void) {
     CHECK(!mtk_csa_find(nocsa, sizeof(nocsa), &nc, &cnt) && !mtk_csa_find(vht160, sizeof(vht160), &nc, &cnt));
     CHECK(!mtk_csa_find(NULL, 0, &nc, &cnt));
 
+    // --- ECSA operating class
+    uint8_t oc = 99;
+    CHECK(mtk_csa_find_ex(ecsa, sizeof(ecsa), &nc, &cnt, &oc) && nc == 116 && oc == 128);
+    CHECK(mtk_csa_find_ex(csa, sizeof(csa), &nc, &cnt, &oc) && nc == 100 && oc == 0);
+    CHECK(!mtk_csa_find_ex(nocsa, sizeof(nocsa), &nc, &cnt, &oc));
+    uint16_t cw = 1;
+    CHECK(mtk_opclass_band(81, &cw) == 1 && cw == 20 && mtk_opclass_band(84, &cw) == 1 && cw == 40);
+    CHECK(mtk_opclass_band(115, &cw) == 2 && cw == 20 && mtk_opclass_band(128, &cw) == 2 && cw == 80 && mtk_opclass_band(129, &cw) == 2 && cw == 160);
+    CHECK(mtk_opclass_band(131, &cw) == 3 && cw == 20 && mtk_opclass_band(134, &cw) == 3 && cw == 160 && mtk_opclass_band(137, &cw) == 3 && cw == 320);
+    CHECK(mtk_opclass_band(0, &cw) == 0 && cw == 0 && mtk_opclass_band(138, NULL) == 0 && mtk_opclass_band(200, NULL) == 0);
+
     // --- fallback holds
     const uint8_t apA[6] = {2, 0, 0, 0, 0, 1}, apB[6] = {2, 0, 0, 0, 0, 2};
     mtk_he160_fb fb = {0};
@@ -144,6 +155,30 @@ int main(void) {
     CHECK(mtk_he_kbps(11, 2, 2, 0) == 1200800);                                          // 80 MHz unchanged
     CHECK(mtk_he_kbps(11, 2, 7, 0) == 2402000);                                          // wider codes clamp to 160
 
+
+    // R3 H5: 160 MHz signalled through HT Operation CCFS2 (VHT Operation width 1, CCFS1 0) with Extended NSS BW in VHT Capabilities
+    {
+        uint8_t ie[64], c80, c160;
+        uint32_t n = 0;
+        // HT Operation: primary 36, secondary above, operation mode word with CCFS2 50 at bits 5-12
+        uint16_t om = (uint16_t)(50u << 5);
+        ie[n++] = 61; ie[n++] = 22; ie[n] = 36; ie[n + 1] = 0x05; ie[n + 2] = (uint8_t)om; ie[n + 3] = (uint8_t)(om >> 8);
+        memset(ie + n + 4, 0, 18); n += 22;
+        uint32_t vc = n;
+        ie[n++] = 191; ie[n++] = 12; memset(ie + n, 0, 12); ie[n + 3] = 0x40; n += 12;    // VHT Cap: Ext NSS BW 1, width set 0
+        ie[n++] = 192; ie[n++] = 5; ie[n] = 1; ie[n + 1] = 42; ie[n + 2] = 0; ie[n + 3] = 0; ie[n + 4] = 0; n += 5;   // 80, CCFS1 0
+        CHECK(mtk_op_width5(ie, n, 36, &c80, &c160) == MTK_OPW_160 && c160 == 50 && c80 == 42);
+        ie[vc + 2 + 3] = 0;                                                               // no Ext NSS BW: CCFS2 not read
+        CHECK(mtk_op_width5(ie, n, 36, &c80, &c160) == MTK_OPW_80 && c160 == 0);
+        ie[vc + 2 + 3] = 0x40;
+        om = (uint16_t)(58u << 5); ie[4] = (uint8_t)om; ie[5] = (uint8_t)(om >> 8);      // CCFS2 58: |58 - 42| != 8
+        CHECK(mtk_op_width5(ie, n, 36, &c80, &c160) == MTK_OPW_80);
+        ie[4] = ie[5] = 0;                                                                // CCFS2 0: 80
+        CHECK(mtk_op_width5(ie, n, 36, &c80, &c160) == MTK_OPW_80);
+        // a short HT Operation (2 bytes body) does not reach the operation mode
+        uint8_t s2[] = {61, 2, 36, 0x05, 191, 12, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 192, 5, 1, 42, 0, 0, 0};
+        CHECK(mtk_op_width5(s2, sizeof(s2), 36, &c80, &c160) == MTK_OPW_80);
+    }
 
     printf("mtk_he160_test: %d checks ok\n", checks);
     return 0;

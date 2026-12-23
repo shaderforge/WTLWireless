@@ -26,21 +26,20 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <libkern/OSByteOrder.h>
+#include "MtkPriv.h"
 #include "MtkDma.hpp"
 #include "MtkChip.h"
 #include "MtkRxDrop.h"
-#include "MtkPriv.h"
 #include "MtkCoreApi.h"
 #include "MtkSupp.h"
 #include "MtkSae.h"
 #include "MtkSuper.h"
-#include "MtkBaPmf.h"
-#include "MtkWpa3Pol.h"
-#include "MtkWipe.h"
-#include "MtkWpa3Pol.h"
-#include "MtkReg.h"
 #include "MtkHe.h"
 #include "MtkHe160.h"
+#include "MtkReg.h"
+#include "MtkSixG.h"
+#include "MtkBaPmf.h"
+#include "MtkWpa3Pol.h"
 
 // One WFDMA ring (mt76_queue): descriptors plus one fixed buffer per slot
 struct MtkRing {
@@ -74,6 +73,7 @@ struct MtkBss {
     int8_t rssi;                               // dBm from the P-RXV RCPI, -127 unknown
     uint8_t sec, akm, pairwise, group, flags;  // MtkUserApi.h MTK_SEC_* / MTK_AKM_* / MTK_CIPHER_* / MTK_BSS_*
     uint8_t probe;                             // the last frame heard was a probe response (else a beacon)
+    uint8_t band;                              // M7 6G: MTK_SIXB_* (== MTK_CHAN_*); 6 GHz only with mtk6g >= 1
     uint16_t cap, bcnInt, rsnCaps;
     uint32_t akmTypes;                         // M7 O5.2c: bit n = AKM 00-0F-AC:n (RSN)
     uint8_t gmgmt;                             // group management cipher (6 = BIP-CMAC-128), 0 = not given
@@ -157,8 +157,8 @@ private:
     int scanStart();
     void scanService();
     void bssAge();
-    void bssNote(const uint8_t *frame, uint32_t len, const char *ssid, uint8_t ssidLen, uint8_t ch, int8_t rssi);
-    void bssNoteFrame(const uint8_t *f, uint32_t flen, int8_t rssi);
+    void bssNote(const uint8_t *frame, uint32_t len, const char *ssid, uint8_t ssidLen, uint8_t ch, int8_t rssi, uint8_t band = 0);
+    void bssNoteFrame(const uint8_t *f, uint32_t flen, int8_t rssi, uint8_t rxCh = 0);
     static void bssParseSec(MtkBss &b);
     static int8_t rxRssi(const uint8_t *p, uint32_t len, uint32_t rxd1);
     static uint32_t rxFrameOffset(uint32_t rxd1, uint32_t rxd2);
@@ -226,8 +226,8 @@ private:
     void saeNoteAuth(const uint8_t *f, uint32_t n);
     void saeWipe();
     bool txMgmtProt(uint8_t *frame, uint32_t len, uint8_t subtype, uint8_t qIdx = 0x10, uint8_t tid = 0);
-    bool pmfPnCheck(bool hasPn, uint64_t pn);
     bool pmfRxMgmt(const uint8_t *f, uint32_t flen, bool decrypted, uint32_t secMode, bool hasPn, uint64_t pn);
+    bool pmfPnCheck(bool hasPn, uint64_t pn);
     void pmfService();
     int staKeyBip(bool add);
     void wpa3Publish();
@@ -235,14 +235,17 @@ private:
     // MtkPower.cpp: CLC + per-rate TX power limits
     int readEeprom(uint32_t offset, uint8_t *val);
     int clcStage();
-    int ratePowerBand(bool is5g, int8_t halfDbm);
+    int ratePowerBand(uint8_t fwBand, int8_t halfDbm);
     int powerStage(bool afterDomain);
     int domainStage();
     uint32_t domainChannels(uint8_t *ch, uint32_t *flags, uint32_t *n2);
     uint32_t coreChannels2(mtk_chan *list, uint32_t max);
     char country[3] = "US";                    // the country in force (regCs.cur); 0.12.1: set_country, applied by the tick
+    // M7 O1.2 (MtkReg.h): regDb = channel domain from wireless-regdb (boot-arg mtkregdb=0: the old table); a new country
+    // waits for join / scan as before and, while awdl0's data path is up, is deferred until it is down (mtkcountryawdl=0:
+    // applied under AWDL as before M7)
     struct mtk_reg_cs regCs = {};
-    bool regDb = true;
+    bool regDb = true, countryAwdlDefer = true;
     void countryService();
     void countryDiag();
     int roc(bool acquire);
@@ -258,6 +261,55 @@ private:
     void he160Service();
     void he160NoteBeacon(const MtkBss &b);
     void he160LinkEnded();
+    // M7 6G (MtkSixG.h, MtkSixG.cpp; boot-args mtk6g / mtk6gopt): 6 GHz scan (1) and join (2)
+    uint32_t sixArg = MTK_6G_OFF, sixOpt = 0;
+    uint8_t fw6g = 0xff;                       // MT_NIC_CAP_6G data[0] from the firmware, 0xff not reported
+    bool sixHw() const;                        // mtk6g >= 1 and the chip / firmware have 6 GHz
+    uint32_t sixChannels(uint8_t *ch, uint32_t *fwFlags, int8_t *dbm = nullptr, uint8_t *lpi = nullptr) const;
+    bool sixInDomain(uint8_t ch) const;
+    void sixInit();
+    void sixPublish(const char *state);
+    int sixJoinWhy(const MtkBss &b) const { return sixJoinWhyFor(b, wantSae); }
+    int sixJoinWhyFor(const MtkBss &b, bool saeRequest) const;   // saeRequest: the join request carries an SAE password
+    // hooks to the WPA3 code (MtkWpa3.cpp, mtksae=1): what it can do, our RSNE / RSNXE (MtkSixG.cpp)
+    void secSixCaps(mtk_six_sec *out, bool saeRequest) const;
+    uint32_t secRsnIe(uint8_t *p);
+    uint32_t secRsnxe(uint8_t *p);
+    bool sixScanNow = false;                   // the scan being started carries 6 GHz channels
+    bool sixScanWanted = false;                // the next scan should (a front-end / user scan, or mtk6g=2)
+    uint8_t sixScanN = 0, sixScanPsc = 0;      // 6 GHz channels / PSC in the last scan request
+    uint32_t sixScans = 0, sixBeacons = 0, sixBeaconsDropped = 0, sixRxHint = 0, sixRxHintOdd = 0, sixRefused = 0;
+    uint32_t sixJoins = 0, sixJoinOk = 0, sixFallback160 = 0, sixMcuErr = 0;
+    int sixLastWhy = MTK_6GW_OFF;
+    struct mtk_rnr_ap sixRnr[10] = {};
+    uint8_t sixRnrN = 0;
+    uint32_t sixRnrSeen = 0;
+    uint8_t sixClcRule[4] = {};               // bytes 4..7 of the matched CLC rule (diagnostics: its 6 GHz flag is not read yet)
+    bool sixClcSeen = false;
+    // the association on 6 GHz (O5.2d)
+    uint8_t tgtBand = MTK_SIXB_2G;             // band of the join target
+    bool sixActive = false;                    // the association is on 6 GHz (HE only, no HT / VHT elements)
+    uint16_t apHe6gCapa = 0;                   // the AP's HE 6 GHz Band Capabilities
+    uint8_t apSixBw = 0, apSixCenter = 0, apSixReg = 0;   // its operation (MtkSixG.h mtk_six_op)
+    uint8_t apSixOp[4] = {};                   // M7 PMF: its 6 GHz Operation Information as sent (primary, control, CCFS0, CCFS1)
+    int six160Why = 0;                         // M7 PMF: MTK_SIXW_* of the last 6 GHz target parse
+    uint32_t six160Offered = 0, six160Ok = 0;  // M7 PMF: 6 GHz association requests with 160 MHz, links up at 160
+    bool six160Hold = false;                   // 160 MHz on 6 GHz refused once (assoc or MCU): 80 until restart
+    bool join6g160 = false;                    // this 6 GHz association request offers 160 MHz
+    // R3 (review R3-6g): mtkr3 bits (MtkSixG.h MTK_R3_*), the MCU-error hold at <= 80 MHz (M3), helpers
+    uint32_t r3Arg = 0;
+    uint8_t sixMcuStrikes = 0;                 // 6 GHz joins in a row whose records the firmware refused at <= 80 MHz
+    bool sixBlocked = false;                   // two of them: no 6 GHz joins until restart (sixJoinWhyFor)
+    uint32_t sixAssocCaps = 0;                 // associations whose response gave the HE / HE 6 GHz capabilities used
+    // a 160 MHz link (5 GHz: he160Active sets chBw 3; 6 GHz: sixParseAp); mtkr3 0x2 = the pre-R3 6 GHz maps
+    bool link160() const { return heActive && chBw == MTK_BW_160 && !(tgtSix() && (r3Arg & MTK_R3_OLD_BW160_6G)); }
+    uint32_t sixProbeIes(uint8_t *p);          // band-3 probe request elements (UNI_SCAN_IE, mtk6gopt 0x1)
+    void sixAssocRespCaps(const uint8_t *ie, uint32_t len);
+    bool tgtSix() const { return tgtBand == MTK_SIXB_6G; }
+    bool tgtOfdm() const { return tgtBand != MTK_SIXB_2G; }   // 5 or 6 GHz: no CCK, OFDM basic rates
+    void sixParseAp();
+    void six160Publish(const char *state);
+    uint8_t *sixAssocIes(uint8_t *p);
 
 public:
     // the user client (MtkUserClient.cpp) runs these on the gate through runAction
@@ -272,6 +324,9 @@ private:
     static const mtk_core_ops_v4 kOpsV4;
     static const mtk_core_ops_v5 kOpsV5;
     static const mtk_core_ops_v6 kOpsV6;
+    static const mtk_core_ops_v7 kOpsV7;
+    static int opGetSixg(void *core, mtk_sixg_info *out);
+    uint32_t rxBadWhy[8] = {};
     static int opGetChipInfo(void *core, mtk_chip_info *out);
     static int opGetChannels2(void *core, mtk_chan *list, uint32_t max, uint32_t *count);
     static int opGetLinkChan(void *core, mtk_chan *out);
@@ -376,8 +431,12 @@ private:
     MtkBss bss[MTK_BSS_CACHE];
     int nBss = 0;
     uint32_t bssGen = 0;                       // bumped per scan, see MtkBss::seenGen
-    bool scanRunning = false, scanWanted = false, scanEverDone = false;
+    bool scanRunning = false, scanWanted = false, scanEverDone = false, lastScanHad6g = false;
     uint32_t scanStartedAt = 0, scanDoneAt = 0, scanFinishedAt = 0, scans = 0, scanFails = 0;
+    // mtkawdlfix 0x400: a scan takes ~6 s and blocks every AWDL TX (awdl_tx_raw -4); while an AWDL peer is heard,
+    // answer scan requests from the BSS cache instead (T2 2026-12-04: 245 refused AWDL frames, mDNS answers expired)
+    uint32_t awdlPeerRxTick = 0, scansDeferred = 0;
+    static uint32_t lastRcpiWord;   // P-RXV word 3 of the last frame rxRssi saw (RCPI per chain), for the AWDL RX trace
     uint8_t scanSeq = 0;
     uint8_t devBand = 0;                       // MTK_Q_BAND_IDX chips: band_idx of the DEV_INFO record (0 2.4 GHz, 1 5 and 6 GHz)
     bool userScanPending = false;              // a userspace scan: the auto-open fallback waits for its outcome
@@ -450,7 +509,7 @@ private:
     uint8_t wantSaePw[64] = {}, wantSaePwLen = 0;
     uint8_t tgtAkm = 2;                        // AKM suite type of this join: 2 PSK, 8 SAE
     bool tgtMfp = false, tgtMfpr = false, tgtH2e = false;
-    uint8_t tgtRsnxe[258] = {};                // the AP's RSNX element (beacon), any length, for the message 3 check
+    uint8_t tgtRsnxe[258] = {};                // the AP's RSNX element (beacon), any length (R1 H2), for the message 3 check
     uint16_t tgtRsnxeLen = 0;
     mtk_sae sae = {};
     uint8_t saePmk[32] = {};
@@ -459,15 +518,16 @@ private:
     AuthEvt saeQ[4];
     uint8_t saeQHead = 0, saeQTail = 0;
     uint32_t saeCommits = 0, saeConfirms = 0, saeOk = 0, saeFails = 0, saeTokens = 0, saeQDropped = 0, saeLastStatus = 0;
-    uint32_t pmfSpoofDrop = 0;                 // management frames with our BSSID in A3 from another transmitter
-    uint32_t saeIgnored = 0, saeBadCommits = 0, saeBadConfirms = 0, saeAlgIgnored = 0, saeSync = 0, saeDeadlineHits = 0, saeRxBad = 0;
-    uint8_t tdSsid[32] = {}, tdSsidLen = 0;    // network whose AP sent transition disable (WPA3 only from then on)
+    uint32_t pmfSpoofDrop = 0;                 // R1 K2: management frames with our BSSID in A3 from another transmitter
+    uint32_t saeIgnored = 0, saeBadCommits = 0, saeBadConfirms = 0, saeAlgIgnored = 0, saeSync = 0, saeDeadlineHits = 0, saeRxBad = 0;   // R1 H4/H5/M4
+    uint8_t tdSsid[32] = {}, tdSsidLen = 0;   // R1 H6: the network whose AP sent transition disable (WPA3 only from then on)
     uint32_t tdSeen = 0, tdApplied = 0;
-    uint64_t rxPnMgmt = 0;                     // replay counter of protected unicast management frames
-    bool pmfPnOn = true;                       // boot-arg mtkpmfpn=0 disables replay check
+    // R1 M1: replay counter of protected individually addressed management frames (802.11-2020 12.5.3.4.4), reset with the PTK
+    uint64_t rxPnMgmt = 0;
+    bool pmfPnOn = true;                       // boot-arg mtkpmfpn=0: no check (A/B only)
     uint32_t pmfPnOk = 0, pmfPnReplay = 0, pmfPnMissing = 0;
     uint32_t saqReplyDropped = 0;
-    uint32_t joinKeyRefused = 0;               // joins stopped by mtk_join_keys_ok (would have been PSK without a PMK)
+    uint32_t joinKeyRefused = 0;               // R1 K1: joins stopped by mtk_join_keys_ok (would have been PSK without a PMK)
     // PMF: the IGTK (software BIP check of broadcast deauth / disassoc, and the firmware copy as Linux mt7925 does it)
     bool igtkSet = false, pendingIgtkSet = false;
     uint8_t igtk[16] = {}, igtkId = 0, pendingIgtk[16] = {}, pendingIgtkId = 0, curGtk[16] = {};
@@ -476,8 +536,8 @@ private:
     int igtkFwRc = 0;
     // SA Query (802.11-2020 11.13): answer the AP's requests; probe the AP after an unprotected deauth / disassoc
     bool saqActive = false, saqSendPending = false;
-    mtk_saq_replies saqReplyQ = {};
-    mtk_saq_ids saqIds = {};
+    mtk_saq_replies saqReplyQ = {};            // R1 N6: the AP's requests to answer (FIFO, was one slot)
+    mtk_saq_ids saqIds = {};                   // R1 N6: ids of our requests, a fresh one per retry
     uint32_t saqStartedAt = 0, saqLastTx = 0;
     uint32_t saqRx = 0, saqReplies = 0, saqProbes = 0, saqTimeouts = 0, pmfUnprotDrop = 0, bipOk = 0, bipBad = 0,
              bipReplay = 0;
@@ -565,7 +625,7 @@ private:
     bool join160Pass = false, he160Active = false;
     uint32_t he160UpAt = 0;                    // ticks of joinUp of the 160 MHz link
     volatile uint8_t he160BcnEvent = 0;        // set on the RX path: 1 CSA, 2 the beacon left 160 MHz / changed primary
-    uint8_t he160CsaCh = 0, he160CsaCount = 0;
+    uint8_t he160CsaCh = 0, he160CsaCount = 0, he160CsaClass = 0;   // class: the ECSA operating class (0 = plain CSA)
     mtk_he160_fb he160Fb = {};
     uint32_t he160Joins = 0, he160JoinOk = 0, he160AssocFallback = 0, he160CsaSeen = 0;
     uint32_t heJoinOk = 0, heJoinFallback = 0, heMcuErr = 0, heMcuLast = 0;
@@ -573,11 +633,15 @@ private:
 
     // 0.6.1 TX diagnostics: sampled TX status (rate, power, tries) and TX-free attempt counts
     uint32_t txsRecords = 0, txsAckErr = 0, txsCountSum = 0, txsSampleSeq = 0;
-    uint32_t txsSampleMask = 63;               // boot-arg mtktxsamp (MtkBaPmf.h mtk_txs_mask)
+    uint32_t txsSampleMask = 63;               // M7 PMF part C: boot-arg mtktxsamp (MtkBaPmf.h mtk_txs_mask)
+    uint32_t awdlTxsOk = 0, awdlTxsErr = 0, awdlTxsCnt = 0, awdlTxsReq = 0;
     uint32_t txsMode[16] = {}, txsMcs[16] = {}, txsNss[4] = {}, txsBw[4] = {};
     int32_t txsPwrSum = 0;
     uint32_t txsLast[8] = {};
     uint32_t tfHeaders = 0, tfAttempts = 0, tfStatErr = 0;
+    // O4 diagnostics: TX tries per sampled frame (1 / 2 / 3 / 4-7 / 8+), and the busiest second of TX / RX packets
+    uint32_t txsTries[5] = {};
+    uint32_t ppsPrevTx = 0, ppsPrevRx = 0, ppsPeakTx = 0, ppsPeakRx = 0;
 
     // W9 block ack
     bool rxBaOn = true, txBaOn = true;         // MtkRxBa / MtkTxBa in Info.plist
@@ -591,6 +655,8 @@ private:
     uint32_t baRxSessions = 0, baTxSessions = 0, baDup = 0, baBuffered = 0, baTimeoutRelease = 0;
     uint32_t barRx = 0, delbaRx = 0;
     // M7 PMF: block ack action frames go out CCMP protected while PMF is in force (boot-arg mtkbaprot=0: as before)
+    bool dbgMac = false;                       // M7 O8: boot-arg mtkdbgmac=1, full MAC addresses / SSIDs in properties (MtkPriv.h)
+    mtk_macstr macStr(const uint8_t *m) const { return mtk_macs(m, dbgMac ? 1 : 0); }
     bool baProtOn = true;
     uint8_t rxBaDialog[8] = {};                // dialog token of the running RX session per TID (repeat detection)
     mtk_ba_stats baSt = {};                    // MtkW9BaPmf
@@ -602,8 +668,6 @@ private:
     uint32_t txInflightMax = 32;               // txCapNoBa, or txCapBa while a TX block-ack session is up
     uint32_t txCapBa = 128, txCapNoBa = 32;    // 0.11.3: settable live (kMtkUcTune); 0.11.2's 512 / 64 was slower
     uint32_t txsDelaySum = 0, txsLastSeq = 0, txsSeqSpan = 0;
-    bool dbgMac = false;                       // boot-arg mtkdbgmac=1: full MAC addresses / SSIDs in properties (MtkPriv.h)
-    mtk_macstr macStr(const uint8_t *m) const { return mtk_macs(m, dbgMac ? 1 : 0); }
 };
 
 #endif

@@ -1,6 +1,6 @@
 // <wtl> project: wtlwireless | file: src/native/MtkChanspec6g.h | author: watchthelight </wtl>
 // SPDX-License-Identifier: ISC
-// M7-O5 prototype (not wired into the kext yet): the chanspec of a scanned BSS for all three bands and up to 160 MHz,
+// M7-O5 prototype, wired in by M7 6G (scan results, WCL_BSS_INFO, 0x1c1): the chanspec of a scanned BSS for all three bands and up to 160 MHz,
 // as IO80211Family 25G332 decodes it (ChanSpecConvToApple80211Channel 0xffffff800219e0ee, IO80211_getBandForChanSpec
 // 0xffffff800219e8e3): bits 0-7 center channel, 8-10 control sideband, 11-13 width (2 = 20, 3 = 40, 4 = 80, 5 = 160,
 // 6 = 80+80), 14-15 band (0 = 2.4 GHz, 1 = 6 GHz, 3 = 5 GHz). The Family's flags for such a chanspec: 2.4 GHz 0x8,
@@ -13,23 +13,20 @@
 #ifndef MTK_CHANSPEC6G_H
 #define MTK_CHANSPEC6G_H
 #include <stdint.h>
+#include "../core/MtkSixG.h"
 
 enum { MTK_CS6_BAND_2G = 0, MTK_CS6_BAND_6G = 1, MTK_CS6_BAND_5G = 3 };
 #define MTK_CS6_BW(w) ((uint16_t)((w) << 11))          // 2 = 20, 3 = 40, 4 = 80, 5 = 160
 
 // 6 GHz preferred scanning channels (IO80211Family k6GHzPSC 0xffffff80023af760: 5, 21, ..., 229)
-static inline int mtkIs6gPsc(uint8_t ch) { return ch >= 5 && ch <= 229 && (ch - 5) % 16 == 0; }
+static inline int mtkIs6gPsc(uint8_t ch) { return mtk_six_is_psc(ch); }
 
 // The 6 GHz Operation Information of an HE Operation element (body after the element id/length), 0 when absent.
-// out[0] primary, out[1] control, out[2] CCFS0, out[3] CCFS1
+// out[0] primary, out[1] control, out[2] CCFS0, out[3] CCFS1. M7 6G: one parser, the core's (MtkSixG.h mtk_he_op6g).
 static inline int mtkHeOp6g(const uint8_t *b, uint8_t len, uint8_t out[4]) {
-    if (len < 7 || b[0] != 36) return 0;
-    uint32_t params = (uint32_t)b[1] | (uint32_t)b[2] << 8 | (uint32_t)b[3] << 16;
-    uint32_t o = 7;                                         // ext id, params(3), color(1), basic MCS(2)
-    if (params & (1u << 14)) o += 3;                         // VHT Operation Information present
-    if (params & (1u << 15)) o += 1;                         // Max Co-Hosted BSSID Indicator present
-    if (!(params & (1u << 17)) || o + 5 > len) return 0;     // 6 GHz Operation Information present
-    for (int i = 0; i < 4; i++) out[i] = b[o + (uint32_t)i];
+    uint8_t o[5];
+    if (!mtk_he_op6g(b, len, o)) return 0;
+    for (int i = 0; i < 4; i++) out[i] = o[i];
     return 1;
 }
 
@@ -58,20 +55,18 @@ static inline uint16_t mtkChanspecEx(uint8_t band, uint8_t ch, const uint8_t *ie
         }
     }
     if (band == MTK_CS6_BAND_6G) {
-        if (!has6g) return ch ? (uint16_t)(ch | MTK_CS6_BW(2) | (MTK_CS6_BAND_6G << 14)) : 0;
-        uint8_t prim = op6[0], ctl = op6[1] & 3, f0 = op6[2], f1 = op6[3];
-        unsigned w = ctl == 0 ? 20 : ctl == 1 ? 40 : ctl == 2 ? 80 : 160;
-        uint8_t center = f0;
-        if (ctl == 3) {
-            int d = (int)f1 - (int)f0;
-            if (f1 && (d == 8 || d == -8)) center = f1;     // 160: CCFS1 is the 160 center
-            else w = 80;                                    // 80+80 (or malformed): use the primary 80
-        }
-        while (w > maxMhz && w > 20) {                      // narrow to the block holding the primary
-            w /= 2;
-            center = (uint8_t)(((prim - 1) / (w / 5)) * (w / 5) + 1 + (w / 10) - 2);
-        }
-        return mtkCs6(MTK_CS6_BAND_6G, prim, center, w);
+        // R3 M4: the core's reading of the 6 GHz Operation Information (MtkSixG.h mtk_six_op: valid primary, 160 from CCFS1
+        // or the draft CCFS0 form, a CCFS off the primary's block replaced by that block), so a scan result, WCL_BSS_INFO and
+        // the join agree; a primary that is no 6 GHz channel (0, even, > 233) falls back to the DS / RXD channel at 20 MHz
+        uint8_t prim = 0, bw = 0, center = 0;
+        (void)op6;
+        if (!has6g || !mtk_six_op(ie, len, &prim, &bw, &center, 0))
+            return ch ? (uint16_t)(ch | MTK_CS6_BW(2) | (MTK_CS6_BAND_6G << 14)) : 0;
+        uint8_t maxBw = maxMhz >= 160 ? 3 : maxMhz >= 80 ? 2 : maxMhz >= 40 ? 1 : 0;
+        mtk_six_narrow(prim, &bw, &center, maxBw);           // narrow to the block holding the primary
+        if (!mtk_six_block_ok(prim, bw, center)) center = mtk_six_center(prim, bw);
+        if (!center || !mtk_six_block_ok(prim, bw, center)) { bw = 0; center = prim; }
+        return mtkCs6(MTK_CS6_BAND_6G, prim, center, 20u << bw);
     }
     if (band == MTK_CS6_BAND_5G && vhtW >= 1 && maxMhz >= 80) {
         uint8_t center80 = c0;

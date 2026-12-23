@@ -60,6 +60,24 @@ int main(void) {
     uint8_t info[MTK_CHINFO_SIZE] = {0};
     mtkChInfoPut(info, 0, 0x5025, 37, 0);
     if (info[0] != 0x25 || info[1] != 0x50 || info[6] != 37) { printf("FAIL chinfo\n"); fails++; }
+    // R3 M4: an invalid primary in the 6 GHz Operation Information falls back to the given channel at 20 MHz (no underflow)
+    {
+        uint8_t b0[] = {255, 12, 36, 0x00, 0x00, 0x02, 0x01, 0xfc, 0xff, 0, 1, 3, 0, 6};
+        uint16_t cs = mtkChanspecEx(MTK_CS6_BAND_6G, 37, b0, sizeof(b0), 20);
+        uint16_t cs0 = mtkChanspecEx(MTK_CS6_BAND_6G, 0, b0, sizeof(b0), 160);
+        if (cs != (37 | MTK_CS6_BW(2) | (MTK_CS6_BAND_6G << 14)) || cs0 != 0) { printf("FAIL prim 0: %04x %04x\n", cs, cs0); fails++; }
+        else printf("ok   primary 0 -> fallback %04x / %04x\n", cs, cs0);
+        // the draft 160 form (CCFS0 = 160 center, CCFS1 0) as the core joins it: 160 around 47
+        uint8_t b1[] = {255, 12, 36, 0x00, 0x00, 0x02, 0x01, 0xfc, 0xff, 37, 3, 47, 0, 6};
+        cs = mtkChanspecEx(MTK_CS6_BAND_6G, 0, b1, sizeof(b1), 160);
+        if (cs != (uint16_t)(47 | (1 << 8) | MTK_CS6_BW(5) | (MTK_CS6_BAND_6G << 14))) { printf("FAIL draft 160: %04x\n", cs); fails++; }
+        else printf("ok   draft 160 form -> %04x\n", cs);
+        // a CCFS0 off the primary's block: the block around the primary (80 @ 39 for primary 37)
+        uint8_t b2[] = {255, 12, 36, 0x00, 0x00, 0x02, 0x01, 0xfc, 0xff, 37, 2, 55, 0, 6};
+        cs = mtkChanspecEx(MTK_CS6_BAND_6G, 0, b2, sizeof(b2), 160);
+        if (cs != (uint16_t)(39 | (1 << 8) | MTK_CS6_BW(4) | (MTK_CS6_BAND_6G << 14))) { printf("FAIL off block: %04x\n", cs); fails++; }
+        else printf("ok   CCFS off the block -> %04x\n", cs);
+    }
     printf("%s\n", fails ? "chanspec6g: FAILED" : "chanspec6g: all ok");
     return fails ? 1 : 0;
 }

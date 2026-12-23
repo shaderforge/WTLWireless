@@ -74,4 +74,34 @@ static const struct mtk_regdb_cc mtk_regdb_ccs[182] = {   // sorted
     { {'V', 'N'}, 0 }, { {'V', 'U'}, 1 }, { {'W', 'F'}, 0 }, { {'W', 'S'}, 2 }, { {'Y', 'E'}, 26 }, { {'Y', 'T'}, 2 },
     { {'Z', 'A'}, 0 }, { {'Z', 'W'}, 2 },
 };
+// M7 6G: 20 MHz channels of 6 GHz; bit i of a mask = mtk_regdb6_ch[i]; dbm = EIRP limit of the rule, lpi = NO-OUTDOOR
+#define MTK_REGDB6_NCH 59u
+static const uint8_t mtk_regdb6_ch[MTK_REGDB6_NCH] = { 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61, 65, 69, 73, 77, 81, 85, 89, 93, 97, 101, 105, 109, 113, 117, 121, 125, 129, 133, 137, 141, 145, 149, 153, 157, 161, 165, 169, 173, 177, 181, 185, 189, 193, 197, 201, 205, 209, 213, 217, 221, 225, 229, 233 };
+struct mtk_regdb6_pat { uint64_t allow, noir, radar; int8_t dbm; uint8_t lpi; };
+static const struct mtk_regdb6_pat mtk_regdb6_pats[14] = {
+    { 0x000000000ffffffull, 0x000000000000000ull, 0x000000000000000ull, 23, 1 },
+    { 0x000000000000000ull, 0x000000000000000ull, 0x000000000000000ull, 0, 0 },
+    { 0x7ffffffffffffffull, 0x000000000000000ull, 0x000000000000000ull, 12, 1 },
+    { 0x0000000ffffffffull, 0x000000000000000ull, 0x000000000000000ull, 23, 1 },
+    { 0x000000000ffffffull, 0x000000000000000ull, 0x000000000000000ull, 12, 1 },
+    { 0x7ffffffffffffffull, 0x000000000000000ull, 0x000000000000000ull, 30, 1 },
+    { 0x7ffffffffffffffull, 0x000000000000000ull, 0x000000000000000ull, 15, 1 },
+    { 0x7ffbfffffffffffull, 0x000000000000000ull, 0x000000000000000ull, 21, 1 },
+    { 0x000000000ffffffull, 0x000000000000000ull, 0x000000000000000ull, 24, 1 },
+    { 0x000000000ffffffull, 0x000000000ffffffull, 0x000000000000000ull, 12, 1 },
+    { 0x000000000ffffffull, 0x000000000000000ull, 0x000000000000000ull, 20, 0 },
+    { 0x7ffffffffffffffull, 0x000000000000000ull, 0x000000000000000ull, 23, 1 },
+    { 0x000000000ffffffull, 0x000000000000000ull, 0x000000000ffffffull, 23, 1 },
+    { 0x7ffffffffffffffull, 0x7ffffffffffffffull, 0x000000000000000ull, 12, 1 },
+};
+static const uint8_t mtk_regdb_pat6[182] = {   // per mtk_regdb_ccs entry
+    0, 0, 1, 1, 0, 1, 1, 2, 1, 0, 3, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1, 1, 1, 1,
+    2, 1, 1, 1, 1, 1, 2, 1, 0, 1, 4, 1, 2, 5, 1, 1, 0, 0, 0, 0, 1, 6, 1, 1,
+    0, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0, 1, 1, 0, 7, 1, 1, 8, 9, 0, 1,
+    0, 0, 0, 0, 0, 8, 0, 1, 0, 0, 1, 0, 0, 0, 1, 1, 1, 6, 0, 4, 0, 1, 1, 0,
+    1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 10, 0, 1, 1, 1, 0, 0, 1, 1, 4, 0, 0,
+    1, 1, 0, 0, 1, 8, 0, 1, 2, 0, 1, 0, 0, 0, 1, 1, 0, 1, 4, 0, 1, 0, 0, 0,
+    1, 11, 0, 0, 0, 0, 0, 1, 1, 2, 1, 1, 1, 1, 12, 0, 0, 0, 1, 0, 0, 0, 1, 13,
+    1, 1, 0, 1, 1, 1, 0, 1, 0, 1, 1, 1, 0, 1,
+};
 #endif

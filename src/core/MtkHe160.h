@@ -48,14 +48,20 @@ static inline uint8_t mtk_center80(uint8_t ch) {
 
 // Operating width of the BSS on primary ch from its elements; *c80 / *c160 the centers (0 when not that wide).
 // VHT Operation first; without one, the VHT Operation Information of the HE Operation (B14). 80+80 counts as 80.
+// R3 H5: with CCFS1 = 0 the 160 MHz center may be CCFS2 of the HT Operation (802.11-2020 9.4.2.56, HT Operation Information
+// B13-B20) when the AP's VHT Capabilities say Extended NSS BW Support (B30-B31 != 0) - mac80211 ieee80211_chandef_vht_oper
+// does the same for drivers with SUPPORTS_VHT_EXT_NSS_BW, which mt792x sets.
 static inline uint8_t mtk_op_width5(const uint8_t *ie, uint32_t len, uint8_t ch, uint8_t *c80, uint8_t *c160) {
     int ht40 = 0, vhtW = -1, heW = -1;
-    uint8_t f0 = 0, f1 = 0, h0 = 0, h1 = 0;
+    uint8_t f0 = 0, f1 = 0, h0 = 0, h1 = 0, ccfs2 = 0, extNss = 0;
     *c80 = *c160 = 0;
     for (const uint8_t *p = ie, *end = ie ? ie + len : ie; p && p + 2 <= end && p + 2 + p[1] <= end; p += 2 + p[1]) {
         const uint8_t *b = p + 2;
         if (p[0] == 61 && p[1] >= 2) {
             ht40 = (b[1] & 4) && ((b[1] & 3) == 1 || (b[1] & 3) == 3);
+            if (p[1] >= 4) ccfs2 = (uint8_t)((b[2] >> 5) | ((b[3] & 0x1fu) << 3));
+        } else if (p[0] == 191 && p[1] >= 4) {
+            extNss = (uint8_t)(b[3] >> 6);
         } else if (p[0] == 192 && p[1] >= 3 && vhtW < 0) {
             vhtW = b[0]; f0 = b[1]; f1 = b[2];
         } else if (p[0] == 255 && p[1] >= 7 && b[0] == 36 && heW < 0) {
@@ -65,6 +71,7 @@ static inline uint8_t mtk_op_width5(const uint8_t *ie, uint32_t len, uint8_t ch,
     }
     if (ch <= 14 || ch > 177) return ht40 && ch <= 14 ? MTK_OPW_40 : MTK_OPW_20;
     if (vhtW < 0 && heW >= 0) { vhtW = heW; f0 = h0; f1 = h1; }
+    if (vhtW == 1 && !f1 && extNss) f1 = ccfs2;
     if (vhtW >= 1) {
         uint8_t ctr = 0;
         int d = (int)f1 - (int)f0;
@@ -120,6 +127,30 @@ static inline int mtk_csa_find(const uint8_t *ie, uint32_t len, uint8_t *newCh, 
     for (const uint8_t *p = ie, *end = ie + len; p + 2 <= end && p + 2 + p[1] <= end; p += 2 + p[1]) {
         if (p[0] == 37 && p[1] >= 3) { *newCh = p[3]; *count = p[4]; return 1; }
         if (p[0] == 60 && p[1] >= 4) { *newCh = p[4]; *count = p[5]; return 1; }
+    }
+    return 0;
+}
+
+// R3 H6 / ECSA: the band an Extended CSA operating class (802.11 Annex E, global classes) names: 0 unknown, 1 2.4 GHz,
+// 2 5 GHz, 3 6 GHz. *bw gets the class width in MHz when known (0 else; 80+80 reports 160).
+static inline int mtk_opclass_band(uint8_t oc, uint16_t *bw) {
+    uint16_t w = 0;
+    int band = 0;
+    if (oc >= 81 && oc <= 84) { band = 1; w = oc == 84 ? 40 : 20; if (oc == 83) w = 40; }
+    else if (oc >= 115 && oc <= 127) { band = 2; w = (oc == 115 || oc == 118 || oc == 121 || oc == 124 || oc == 125) ? 20 : 40; }
+    else if (oc >= 128 && oc <= 130) { band = 2; w = oc == 128 ? 80 : 160; }
+    else if (oc >= 131 && oc <= 137) { band = 3; static const uint16_t bws[] = {20, 40, 80, 160, 160, 0, 320}; w = bws[oc - 131]; }
+    if (bw) *bw = w;
+    return band;
+}
+
+// Like mtk_csa_find, plus the operating class of an Extended CSA (0 for a plain CSA, which stays in the band). 1 and the
+// out values, else 0.
+static inline int mtk_csa_find_ex(const uint8_t *ie, uint32_t len, uint8_t *newCh, uint8_t *count, uint8_t *opClass) {
+    if (!ie) return 0;
+    for (const uint8_t *p = ie, *end = ie + len; p + 2 <= end && p + 2 + p[1] <= end; p += 2 + p[1]) {
+        if (p[0] == 37 && p[1] >= 3) { *newCh = p[3]; *count = p[4]; if (opClass) *opClass = 0; return 1; }
+        if (p[0] == 60 && p[1] >= 4) { *newCh = p[4]; *count = p[5]; if (opClass) *opClass = p[3]; return 1; }
     }
     return 0;
 }

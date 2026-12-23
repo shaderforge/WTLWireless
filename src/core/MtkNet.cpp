@@ -220,7 +220,7 @@ void WTLWireless::rxFrame(const uint8_t *p, uint32_t len) {
     }
     if (type == 0) {
         if ((sub == 8 || sub == 5) && flen >= 36 && !(f[10] & 1) && !memcmp(f + 10, f + 16, 6)) {
-            bssNoteFrame(f, flen, rxRssi(p, len, rxd1));              // beacons keep the cache fresh while associated
+            bssNoteFrame(f, flen, rxRssi(p, len, rxd1), sixArg ? p[13] : 0);
             return;
         }
         // M7 O5.2c: with PMF in force, robust management frames are checked first (BIP, protection, SA Query)
@@ -919,8 +919,26 @@ const mtk_core_ops_v6 WTLWireless::kOpsV6 = {
     &WTLWireless::opGetChipInfo, &WTLWireless::opGetChannels2, &WTLWireless::opGetLinkChan,
 };
 
+// v7 = v6 + get_sixg; mtk_bss_info.band and get_link_chan's MTK_CHAN_6G are valid from here on
+const mtk_core_ops_v7 WTLWireless::kOpsV7 = {
+    {{{{{{MTK_CORE_API_V7, sizeof(mtk_core_ops_v7), &WTLWireless::opSetCallbacks, &WTLWireless::opTx, &WTLWireless::opSetEnabled,
+          &WTLWireless::opGetMac, &WTLWireless::opGetLinkInfo},
+         &WTLWireless::opScan, &WTLWireless::opResults, &WTLWireless::opJoin, &WTLWireless::opDisconnect, &WTLWireless::opStatus},
+        &WTLWireless::opSetMode, &WTLWireless::opGetBss, &WTLWireless::opGetChannels, &WTLWireless::opTxBytes},
+       &WTLWireless::opSetMac},
+      &WTLWireless::opGetRateInfo, &WTLWireless::opSetCountry},
+     &WTLWireless::opGetChipInfo, &WTLWireless::opGetChannels2, &WTLWireless::opGetLinkChan},
+    &WTLWireless::opGetSixg,
+};
+
 IOReturn WTLWireless::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
                                        void *param3, void *param4) {
+    if (functionName && functionName->isEqualTo(MTK_CORE_OPS_V7)) {
+        if (!param1 || !param2) return kIOReturnBadArgument;
+        *(const mtk_core_ops_v7 **)param1 = &kOpsV7;
+        *(void **)param2 = this;
+        return kIOReturnSuccess;
+    }
     if (functionName && functionName->isEqualTo(MTK_CORE_OPS_V6)) {
         if (!param1 || !param2) return kIOReturnBadArgument;
         *(const mtk_core_ops_v6 **)param1 = &kOpsV6;
@@ -1061,7 +1079,8 @@ int WTLWireless::opGetChipInfo(void *core, mtk_chip_info *out) {
     r.hw_max_bw = c->maxBw;
     r.hw_he = c->he;
     r.hw_eht = c->eht;
-    r.bands = c->bands & (MTK_CAP_2G | MTK_CAP_5G);                   // 6 GHz needs SAE
+    r.bands = c->bands & (MTK_CAP_2G | MTK_CAP_5G);
+    if (self->sixHw()) r.bands |= MTK_CAP_6G;
     r.nss = c->nss < 2 ? c->nss : 2;                                  // the rate tables stop at two streams
     r.max_bw = c->maxBw < MTK_BW_80 ? c->maxBw : (uint8_t)MTK_BW_80;  // joinChannel uses 160 as 80
     // M7 O5.2a: with mtk160=1 (and HE joins) the core joins at 160 MHz where the AP offers it: the front end reports 160 MHz
@@ -1082,7 +1101,7 @@ int WTLWireless::opGetLinkChan(void *core, mtk_chan *out) {
     if (!out) return -1;
     bzero(out, sizeof(*out));
     if (!self->linkUp) return -2;
-    out->band = self->tgtCh > 14 ? MTK_CHAN_5G : MTK_CHAN_2G;         // no 6 GHz joins yet
+    out->band = self->tgtSix() ? MTK_CHAN_6G : self->tgtCh > 14 ? MTK_CHAN_5G : MTK_CHAN_2G;         // no 6 GHz joins yet
     out->bw = self->htActive ? self->chBw : 0;
     out->chan = self->tgtCh;
     out->center = out->bw ? self->chCenter : self->tgtCh;
@@ -1142,7 +1161,7 @@ static uint32_t phyKbps(uint8_t mcs, uint8_t nss, uint8_t bw, bool sgi) {
 void WTLWireless::rateInfo(mtk_rate_info *out) const {
     uint8_t bw = htActive ? chBw : 0;
     const uint8_t txBwMax = bw >= 3 ? 3 : 2;      // O5.2a: the TX status BW field reaches 3 (160 MHz) only on a 160 MHz link
-    bool sgi = htActive && (bw == 3 ? (apVhtCap & 0x40) : bw == 2 ? (apVhtCap & 0x20) : bw == 1 ? (apHtCap & 0x40) : (apHtCap & 0x20));
+    bool sgi = htActive && !sixActive && (bw == 3 ? (apVhtCap & 0x40) : bw == 2 ? (apVhtCap & 0x20) : bw == 1 ? (apHtCap & 0x40) : (apHtCap & 0x20));
     uint8_t maxMcs = 0;
     uint16_t heMap = heActive ? mtk_he_map_and(apHeInfo.rx80, mtk_he_own_map(2)) : MTK_HE_MAP_NONE;
     if (heActive && mtk_he_max_mcs(heMap) != 0xff) {
