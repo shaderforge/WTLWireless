@@ -25,6 +25,11 @@ clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-r
 "$OUT/mtk_bapmf_test" || exit 1
   mtk_reg_test.c -o "$OUT/mtk_reg_test"
 "$OUT/mtk_reg_test" || exit 1
+  mtk_he_test.c -o "$OUT/mtk_he_test"
+"$OUT/mtk_he_test" || exit 1
+clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
+  mtk_he160_test.c -o "$OUT/mtk_he160_test"
+"$OUT/mtk_he160_test" || exit 1
 "$OUT/mtk_super_test" || exit 1
 "$OUT/mtk_wpa_test" | tee "$OUT/result.txt"
 cat "$OUT/sae.txt" >> "$OUT/result.txt"

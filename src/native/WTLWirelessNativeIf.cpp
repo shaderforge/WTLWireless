@@ -49,8 +49,25 @@ WTLWirelessNativeIf *WTLWirelessNativeIf::withController(WTLWirelessNative *cont
     i->setInterfaceRole(role);
     i->setInterfaceId(ifId);
     i->ctl = controller;
+    if (controller->chip().he) controller->setProperty("MtkNativeWclReady", i->enableWclReadyForHe());
     if (!i->attach(controller)) { i->release(); return nullptr; }
     return i;
+}
+
+// Z1b2 (RE 25G332): macOS shows 11ax from WCLConfigManager::getPHY_MODE, which reads WCL's own copy of the card capabilities
+// (WCLDeviceConfiguration +0xc98, byte +0x15 bit 7). That copy is written only by WCLConfigManager::loadCardCapbilities, run
+// from fwLoadCompleteNotificationHandler, i.e. after the driver's 0x37 driver available + 0x31 interfaces reset complete
+// (WCLSystemStateManager::driverAvailableEventHandler 0xf8 bytes, resetInterfaceHandler u32 1 -> FW_LOADED). On Tahoe those
+// were off by default (kWclReadyDefault), so WCL never asked and kept zeros: bit 143 never reached it. With 11ax announced the
+// interface now posts them once the data path is up and after a power-on, as on Sequoia. The same handler also asks for 0x167
+// HW_ADDR (refused on Tahoe as before: WCL logs and keeps what it has) and 0x1c1 channel info (refused, kept), sets the
+// country code and lets the scan / net / roam / BG-scan / 11ax managers run their firmware-loaded steps.
+const char *WTLWirelessNativeIf::enableWclReadyForHe() {
+    if (wclReadyArgSet) return wclReadyEnabled ? "on (mtkwclready=1)" : "off (mtkwclready=0): WCL keeps no capability copy, macOS shows no 11ax";
+    if (wclReadyEnabled) return "on (default of this ABI)";
+    wclReadyEnabled = true;
+    __atomic_store_n(&wclReadyPending, true, __ATOMIC_RELEASE);
+    return "on (mtkhe=1: WCL loads the card capabilities)";
 }
 
 bool WTLWirelessNativeIf::init() {
@@ -64,7 +81,7 @@ bool WTLWirelessNativeIf::init() {
     uint32_t v = tahoeEvents;
     if (PE_parse_boot_argn("mtknativelqm", &v, sizeof(v))) tahoeEvents = v != 0;
     v = wclReadyEnabled;
-    if (PE_parse_boot_argn("mtkwclready", &v, sizeof(v))) wclReadyEnabled = v != 0;
+    if (PE_parse_boot_argn("mtkwclready", &v, sizeof(v))) { wclReadyEnabled = v != 0; wclReadyArgSet = true; }
     __atomic_store_n(&wclReadyPending, wclReadyEnabled, __ATOMIC_RELEASE);   // once after start, from the first control poll with the data path up
     v = useCandidate;
     if (PE_parse_boot_argn("mtknativecand", &v, sizeof(v))) useCandidate = v != 0;

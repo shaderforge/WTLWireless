@@ -317,7 +317,6 @@ IOReturn WTLWirelessNativeIf::setWCL_REAL_TIME_MODE(apple80211_wcl_real_time_mod
 IOReturn WTLWirelessNativeIf::setVOICE_IND_STATE(apple80211_voice_ind_state* a1) { nativeCall(ctl, 'S', 608); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::setRSN_XE(apple80211_rsn_xe_data* a1) { nativeCall(ctl, 'S', 609); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::setMWS_ACCESSORY_POWER_LIMIT_WIFI_ENH(apple80211_mws_accessory_power_limit* a1) { nativeCall(ctl, 'S', 610); return kIOReturnUnsupported; }
-IOReturn WTLWirelessNativeIf::setWCL_ULOFDMA_STATE(apple80211_wcl_ulofdma_state* a1) { nativeCall(ctl, 'S', 611); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::setWCL_ACTION_FRAME(apple80211_wcl_action_frame* a1) { nativeCall(ctl, 'S', 612); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::setGAS_ABORT(void* a1) { nativeCall(ctl, 'S', 613); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::setDHCP_RENEWAL_DATA(apple80211_dhcp_renewal_data* a1) { nativeCall(ctl, 'S', 615); return kIOReturnUnsupported; }
