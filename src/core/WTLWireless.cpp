@@ -142,6 +142,10 @@ bool WTLWireless::start(IOService *provider) {
     if (stallSec > 600) stallSec = 600;
     mtk_super_init(&super, stallSec * 1000);
     setNum("MtkStallSec", stallSec);
+    mtk_reg_cs_init(&regCs, "US");
+    uint32_t regArg = 1;
+    if (PE_parse_boot_argn("mtkregdb", &regArg, sizeof(regArg))) regDb = regArg != 0;
+    countryDiag();
     uint32_t rxDropArg = 0;                     // AWDL phase 0 instrumentation, off unless the boot-arg says 1
     PE_parse_boot_argn("mtkrxdrop", &rxDropArg, sizeof(rxDropArg));
     rxDropOn = rxDropArg == 1;
