@@ -255,13 +255,13 @@ IOReturn WTLWirelessNativeIf::setMacAddress(mloAddrArray &addresses) {
     uint8_t m[6];
     memcpy(m, &addresses, 6);
     if ((m[0] & 1) || !(m[0] | m[1] | m[2] | m[3] | m[4] | m[5])) {
-        nativeTrace(ctl, "if:setMacAddress %02x:%02x:%02x:%02x:%02x:%02x refused (not unicast)", m[0], m[1], m[2], m[3], m[4], m[5]);
+        nativeTrace(ctl, "if:setMacAddress %s refused (not unicast)", nativeMac(m).s);
         return kIOReturnBadArgument;
     }
     if (!ops4 || !ops4->set_mac || !coreLoop) return kIOReturnNotReady;
     int rc = -2;
     if (coreLoop->runAction(gatedSetMac, this, m, &rc) != kIOReturnSuccess) rc = -2;
-    nativeTrace(ctl, "if:setMacAddress %02x:%02x:%02x:%02x:%02x:%02x -> %d", m[0], m[1], m[2], m[3], m[4], m[5], rc);
+    nativeTrace(ctl, "if:setMacAddress %s -> %d", nativeMac(m).s, rc);
     if (rc == 0) memcpy(curMac, m, 6);
     // WCLJoinManager issues 0x170 before every join and tolerates success and NotPermitted (an address not applied), nothing else
     return rc == 0 ? kIOReturnSuccess : rc == -1 ? kIOReturnBadArgument : kIOReturnNotPermitted;
@@ -514,9 +514,14 @@ IOReturn WTLWirelessNativeIf::setWCL_ASSOCIATE(apple80211AssocCandidates *d) {
         memcpy(p.bssid, b + 0x21c, 6);
         if ((p.bssid[0] & 1) || !(p.bssid[0] | p.bssid[1] | p.bssid[2] | p.bssid[3] | p.bssid[4] | p.bssid[5])) bzero(p.bssid, 6);
     }
-    if (assocTraced < 8) nativeTrace(ctl, "assoc:candidates %u bssid %02x:%02x:%02x:%02x:%02x:%02x rest %02x%02x%02x%02x%02x%02x %02x%02x%02x%02x%02x%02x",
-                                     nCand, p.bssid[0], p.bssid[1], p.bssid[2], p.bssid[3], p.bssid[4], p.bssid[5],
-                                     b[0x222], b[0x223], b[0x224], b[0x225], b[0x226], b[0x227], b[0x228], b[0x229], b[0x22a], b[0x22b], b[0x22c], b[0x22d]);
+    if (assocTraced < 8) {
+        if (nativeDbgMac())
+            nativeTrace(ctl, "assoc:candidates %u bssid %s rest %02x%02x%02x%02x%02x%02x %02x%02x%02x%02x%02x%02x",
+                        nCand, nativeMac(p.bssid).s,
+                        b[0x222], b[0x223], b[0x224], b[0x225], b[0x226], b[0x227], b[0x228], b[0x229], b[0x22a], b[0x22b], b[0x22c], b[0x22d]);
+        else
+            nativeTrace(ctl, "assoc:candidates %u bssid %s", nCand, nativeMac(p.bssid).s);
+    }
     int rc = -2;
     if (coreLoop->runAction(gatedJoin, this, &p, &rc) != kIOReturnSuccess) rc = -2;   // &p == &js (first member)
     bzero(&js, sizeof(js));
@@ -868,7 +873,7 @@ IOReturn WTLWirelessNativeIf::getHW_ADDR(apple80211_hw_mac_address *d) {
     store<uint32_t>(d, 0, 1);
     memcpy((uint8_t *)d + 4, ctl->stationAddress(), 6);
     const uint8_t *m = ctl->stationAddress();
-    if (miscTraced++ < 12) nativeTrace(ctl, "wcl:hw addr %02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5]);
+    if (miscTraced++ < 12) nativeTrace(ctl, "wcl:hw addr %s", nativeMac(m).s);
     return kIOReturnSuccess;
 }
 #endif

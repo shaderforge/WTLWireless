@@ -30,6 +30,8 @@ clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-r
 clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
   mtk_he160_test.c -o "$OUT/mtk_he160_test"
 "$OUT/mtk_he160_test" || exit 1
+  mtk_priv_test.c -o "$OUT/mtk_priv_test"
+"$OUT/mtk_priv_test" || exit 1
 "$OUT/mtk_super_test" || exit 1
 "$OUT/mtk_wpa_test" | tee "$OUT/result.txt"
 cat "$OUT/sae.txt" >> "$OUT/result.txt"

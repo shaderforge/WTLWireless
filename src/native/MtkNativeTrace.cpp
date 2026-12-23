@@ -6,6 +6,7 @@
 #include <IOKit/IOLocks.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <string.h>
 
@@ -31,6 +32,15 @@ void appendProperty(IORegistryEntry *e, const char *key, const char *add, bool &
     if (!full) e->setProperty(key, buf);
 }
 } // namespace
+
+bool nativeDbgMac() {
+    static int cached = -1;
+    if (cached < 0) {
+        uint32_t v = 0;
+        cached = (PE_parse_boot_argn("mtkdbgmac", &v, sizeof(v)) && v == 1) ? 1 : 0;
+    }
+    return cached != 0;
+}
 
 void nativeTrace(IORegistryEntry *e, const char *fmt, ...) {
     if (!e) return;

@@ -146,6 +146,8 @@ bool WTLWireless::start(IOService *provider) {
     uint32_t regArg = 1;
     if (PE_parse_boot_argn("mtkregdb", &regArg, sizeof(regArg))) regDb = regArg != 0;
     countryDiag();
+    uint32_t dbgMacArg = 0;
+    if (PE_parse_boot_argn("mtkdbgmac", &dbgMacArg, sizeof(dbgMacArg))) dbgMac = dbgMacArg == 1;
     uint32_t rxDropArg = 0;                     // AWDL phase 0 instrumentation, off unless the boot-arg says 1
     PE_parse_boot_argn("mtkrxdrop", &rxDropArg, sizeof(rxDropArg));
     rxDropOn = rxDropArg == 1;
