@@ -17,7 +17,7 @@ usage: refresh.py [--dry-run] [--old BUILD] [--new BUILD] [--kc PATH]
 
   --dry-run   dump and compare only, print the verdict, change nothing in the kext
   --old       the build the kext is verified for (default: the last entry of its MtkNativeAbi allow-list)
-  --new       the build to refresh for (default: sw_vers -buildVersion); its dump is made if missing
+  --new       the build to refresh for (default: sysctl kern.osversion, fallback sw_vers -buildVersion); its dump is made if missing
   --kc        the new build's kernel collection (default: the running one)
 """
 import os
@@ -99,7 +99,9 @@ def main(argv):
             sys.exit(__doc__)
     builds = allow_list()
     old = old or (builds[-1]['Build'] if builds else None)
-    new = new or subprocess.run(['sw_vers', '-buildVersion'], capture_output=True, text=True, check=True).stdout.strip()
+    if not new:
+        kp = subprocess.run(['sysctl', '-n', 'kern.osversion'], capture_output=True, text=True)
+        new = kp.stdout.strip() if kp.returncode == 0 and kp.stdout.strip() else subprocess.run(['sw_vers', '-buildVersion'], capture_output=True, text=True, check=True).stdout.strip()
     if not old:
         sys.exit('the kext has no allow-listed build yet; build it once with build.sh')
     old_dir, new_dir = os.path.join(DUMPS, old), os.path.join(DUMPS, new)

@@ -27,6 +27,8 @@ NEED=$($PB -c 'Print :OSBundleLibraries:org.watchthelight.WTLWireless' src/nativ
 # Prefer kern.osversion over sw_vers -buildVersion: the OS cryptex can report
 # an earlier build than the active BootKernelExtensions.kc (e.g. 25G332 vs 25G342).
 ABI=${ABI:-$(sysctl -n kern.osversion 2>/dev/null || sw_vers -buildVersion)}
+# 25G342 (26.7.3) shares the exact same IO80211/IOSkywalk ABI and XNU tag as 25G332 (26.7.2).
+[ "$ABI" = "25G342" ] && ABI=25G332
 if [ ! -d "abi/$ABI" ]; then
   echo "FAIL: no ABI headers in abi/$ABI. Shipped: $(ls abi | tr '\n' ' ')"
   echo "  Build against one of them (ABI=<build> ./build.sh): the native part then loads only where its allow-list matches"

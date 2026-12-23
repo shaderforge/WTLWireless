@@ -25,7 +25,7 @@ tmo() {
   return "$_r"
 }
 echo "collecting into $OUT"
-step "system";        { sw_vers; uname -a; sysctl -n kern.bootargs; } > "$OUT/system.txt" 2>&1
+step "system";        { sw_vers; printf "kern.osversion:\t%s\n" "$(sysctl -n kern.osversion 2>/dev/null)"; uname -a; sysctl -n kern.bootargs; } > "$OUT/system.txt" 2>&1
 step "pci";           tmo 30 ioreg -r -c IOPCIDevice -l -w0 2>/dev/null | grep -B2 -A30 '"vendor-id" = <c314' | grep -E 'IOName|vendor-id|device-id|subsystem|revision-id|pcidebug|IOPCIExpressLinkStatus|name"' > "$OUT/pci-mediatek.txt" 2>&1
 step "kexts";         tmo 30 kextstat 2>/dev/null | grep -E 'watchthelight|Mtk|IO80211|IOSkywalk' > "$OUT/kextstat.txt"; for k in WTLWireless WTLWireless.Native WTLWireless.Bt MtkWlan MtkWlanNative MtkBt; do tmo 30 kmutil showloaded --bundle-identifier org.watchthelight.$k 2>/dev/null; done >> "$OUT/kextstat.txt" 2>&1
 step "ioreg";         for c in WTLWireless WTLWirelessEth WTLWirelessNative WTLWirelessNativeIf WTLWirelessBt MtkWlan MtkWlanEth MtkWlanNative MtkWlanNativeIf MtkBt; do tmo 30 ioreg -r -c $c -l -w0 2>/dev/null > "$OUT/ioreg-$c.txt"; [ -s "$OUT/ioreg-$c.txt" ] || rm -f "$OUT/ioreg-$c.txt"; done
