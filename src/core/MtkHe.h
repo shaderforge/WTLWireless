@@ -162,11 +162,14 @@ static inline uint32_t mtk_he_cap_ie(uint8_t *p, const mtk_he_own *own) {
     return len;
 }
 
-// Body of UNI_BSS_INFO_HE_BASIC (t points at the TLV, tag and length are the caller's): our TX map per width; ownTx160 is
-// MTK_HE_MAP_NONE unless the link is 160 MHz (mtk160)
-static inline void mtk_he_fill_bss_basic(uint8_t *t, uint16_t ownTx80, uint16_t ownTx160) {
-    mtk_he_put16(t + 4, MTK_HE_RTS_THRES);
-    t[6] = MTK_HE_PE_DURATION;
+// Body of UNI_BSS_INFO_HE_BASIC (t points at the TLV, tag and length are the caller's): TXOP duration RTS threshold and
+// default PE duration from the AP's HE Operation (falling back to 1023 / 4 when absent or zero), plus our TX map per
+// width; ownTx160 is MTK_HE_MAP_NONE unless the link is 160 MHz (mtk160).
+static inline void mtk_he_fill_bss_basic(uint8_t *t, const mtk_he_ap *ap, uint16_t ownTx80, uint16_t ownTx160) {
+    uint16_t rts = (ap && ap->op) ? (uint16_t)((ap->op_params >> 4) & 0x3ffu) : 0;
+    uint8_t pe = (ap && ap->op) ? (uint8_t)(ap->op_params & 0x7u) : 0;
+    mtk_he_put16(t + 4, rts ? rts : (uint16_t)MTK_HE_RTS_THRES);
+    t[6] = pe ? pe : (uint8_t)MTK_HE_PE_DURATION;
     t[7] = 0;                           // su_disable
     mtk_he_put16(t + 8, ownTx80);       // max_nss_mcs[BW80]
     mtk_he_put16(t + 10, ownTx160);     // BW160: MTK_HE_MAP_NONE (not offered) below 160 MHz

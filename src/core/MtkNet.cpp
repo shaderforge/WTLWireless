@@ -537,6 +537,7 @@ int WTLWireless::reload(const char *why) {
     IOLog("WTLWireless: reload: %s\n", pm);
     fwDead = true;                              // the teardown below must not wait 3 s per firmware command
     bool scanWasRunning = scanRunning;
+    he160LinkEnded();                           // O5.2a: count early loss on a 160 MHz link before teardown clears he160Active
     joinTeardown(0);
     scanRunning = false;
     if (scanWasRunning && feScanDone && fe.ctx) feScanDone(fe.ctx, -1, 0);

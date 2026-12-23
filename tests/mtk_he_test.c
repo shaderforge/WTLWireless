@@ -85,13 +85,15 @@ int main(void) {
     // --- firmware TLV bodies: sizes as mt76 (struct bss_info_uni_he 16, bss_info_uni_bss_color 8, sta_rec_he_v2 28)
     uint8_t t[64];
     memset(t, 0xcc, sizeof(t));
-    mtk_he_fill_bss_basic(t, 0xfffa, MTK_HE_MAP_NONE);
+    mtk_he_fill_bss_basic(t, NULL, 0xfffa, MTK_HE_MAP_NONE);
     CHECK(mtk_he_le16(t + 4) == 1023 && t[6] == 4 && t[7] == 0);
     CHECK(mtk_he_le16(t + 8) == 0xfffa && mtk_he_le16(t + 10) == 0xffff && mtk_he_le16(t + 12) == 0xffff);
     CHECK(t[14] == 0xcc && t[16] == 0xcc);                      // rsv[2] untouched (the Msg buffer is zeroed), nothing past 16
     CHECK(MTK_HE_BSS_BASIC_LEN == 4 + 2 + 1 + 1 + 3 * 2 + 2);
 
     mtk_he_parse(ies, sizeof(ies), &ap);
+    mtk_he_fill_bss_basic(t, &ap, 0xfffa, MTK_HE_MAP_NONE);
+    CHECK(mtk_he_le16(t + 4) == 31 && t[6] == 4);               // op_params 0x0001f4 -> RTS thres 31, PE duration 4
     memset(t, 0xcc, sizeof(t));
     mtk_he_fill_bss_color(t, &ap);
     CHECK(t[4] == 1 && t[5] == 42 && t[6] == 0xcc && t[8] == 0xcc);

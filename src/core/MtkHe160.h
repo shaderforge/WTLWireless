@@ -124,6 +124,12 @@ static inline int mtk_csa_find(const uint8_t *ie, uint32_t len, uint8_t *newCh, 
     return 0;
 }
 
+// Is a CSA element an actionable channel switch for our link? Ignore same-channel announcements and wait for the
+// countdown (count <= 1; 0 = switch at any time, 1 = switch before the next beacon).
+static inline int mtk_csa_should_leave(uint8_t curCh, uint8_t newCh, uint8_t count) {
+    return newCh != 0 && newCh != curCh && count <= 1;
+}
+
 // ---- fallback state ----------------------------------------------------------------------------------------------------
 // Why 160 MHz is held off. A refusal by the AP holds it for that BSS only until the next driver start (the AP's answer
 // will not change); a firmware error holds it for every BSS until the next start (the firmware does not take the records);

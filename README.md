@@ -410,7 +410,9 @@ that boots both, build the bundle twice and give each its own OpenCore entries (
 `MinKernel 25.0.0` for the Tahoe one). Boot-args of the Wi-Fi menu part that matter on Sequoia:
 
 - `mtkwclready=0`: do not post the driver-available (0x37) and interfaces-ready (0x31) events. Default on for a Sequoia
-  build, off for Tahoe. Without them WCL never reads the hardware MAC, and joins without a private address fail.
+  build, off for Tahoe — except when `mtkhe=1` is set on Tahoe, which also enables 0x37 + 0x31 so WCL loads the card's
+  11ax capabilities (use `mtkwclready=0` to keep them off). Without them on Sequoia WCL never reads the hardware MAC,
+  and joins without a private address fail.
 - `mtknativelqm=1`: post the 0x27 link-quality and 0xaf beacon-counter events. Default off for a Sequoia build (their
   layouts were read on 25G241 only), on for Tahoe; `mtknativelqm=0` turns them off there.
 - `mtknativecand=1`: read the candidate BSSID at the 25G241 offsets of the join request. Default off for a Sequoia build,

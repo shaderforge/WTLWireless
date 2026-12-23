@@ -183,7 +183,7 @@ int WTLWireless::bssInfo(bool enable) {
     f[4] = 1;
     put16(f + 8, 9);
     if (enable && heActive) {                   // mt7925_mcu_add_bss_info order: ..., IFS, HE_BASIC, BSS_COLOR, RLM
-        mtk_he_fill_bss_basic(m.tlv(MTK_HE_BSS_TAG_BASIC, MTK_HE_BSS_BASIC_LEN), mtk_he_own_map(2),
+        mtk_he_fill_bss_basic(m.tlv(MTK_HE_BSS_TAG_BASIC, MTK_HE_BSS_BASIC_LEN), &apHeInfo, mtk_he_own_map(2),
                               he160Active ? mtk_he_own_map(2) : (uint16_t)MTK_HE_MAP_NONE);
         mtk_he_fill_bss_color(m.tlv(MTK_HE_BSS_TAG_COLOR, MTK_HE_BSS_COLOR_LEN), &apHeInfo);
     }
@@ -576,18 +576,20 @@ void WTLWireless::he160LinkEnded() {
     }
 }
 
-// From bssNote (RX path, no firmware commands): a beacon of the AP we are associated to. A (extended) channel switch
-// announcement, or (on a 160 MHz link) a beacon that no longer says 160 MHz at our center / primary, is noted for the tick.
+// From bssNote (RX path, no firmware commands): a beacon of the AP we are associated to on a 160 MHz link. A (extended)
+// channel switch announcement (to a different channel, once the countdown reaches <= 1), or a beacon that no longer
+// says 160 MHz at our center / primary, is noted for the tick.
 void WTLWireless::he160NoteBeacon(const MtkBss &b) {
-    if (!he160Arg || joinState != 5 || he160BcnEvent) return;
+    if (!he160Arg || !he160Active || joinState != 5 || he160BcnEvent) return;
     uint8_t nc = 0, cnt = 0;
     if (mtk_csa_find(b.ie, b.ieLen, &nc, &cnt)) {
-        he160CsaCh = nc;
-        he160CsaCount = cnt;
-        he160BcnEvent = 1;
+        if (mtk_csa_should_leave(tgtCh, nc, cnt)) {
+            he160CsaCh = nc;
+            he160CsaCount = cnt;
+            he160BcnEvent = 1;
+        }
         return;
     }
-    if (!he160Active) return;
     uint8_t c80 = 0, c160 = 0;
     uint8_t w = mtk_op_width5(b.ie, b.ieLen, b.ch, &c80, &c160);
     if (b.ch != tgtCh || w != MTK_OPW_160 || c160 != chCenter) {

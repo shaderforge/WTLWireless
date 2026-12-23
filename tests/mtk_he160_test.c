@@ -72,6 +72,9 @@ int main(void) {
     CHECK(mtk_csa_find(ecsa, sizeof(ecsa), &nc, &cnt) && nc == 116 && cnt == 3);
     CHECK(!mtk_csa_find(nocsa, sizeof(nocsa), &nc, &cnt) && !mtk_csa_find(vht160, sizeof(vht160), &nc, &cnt));
     CHECK(!mtk_csa_find(NULL, 0, &nc, &cnt));
+    CHECK(!mtk_csa_should_leave(36, 36, 0) && !mtk_csa_should_leave(36, 0, 0));       // same channel or zero ignored
+    CHECK(!mtk_csa_should_leave(36, 100, 5) && !mtk_csa_should_leave(36, 100, 2));    // wait for countdown <= 1
+    CHECK(mtk_csa_should_leave(36, 100, 1) && mtk_csa_should_leave(36, 100, 0));
 
     // --- fallback holds
     const uint8_t apA[6] = {2, 0, 0, 0, 0, 1}, apB[6] = {2, 0, 0, 0, 0, 2};
@@ -124,9 +127,9 @@ int main(void) {
     // --- TLV BW160 maps
     uint8_t t[64];
     memset(t, 0xcc, sizeof(t));
-    mtk_he_fill_bss_basic(t, 0xfffa, 0xfffa);
+    mtk_he_fill_bss_basic(t, NULL, 0xfffa, 0xfffa);
     CHECK(mtk_he_le16(t + 8) == 0xfffa && mtk_he_le16(t + 10) == 0xfffa && mtk_he_le16(t + 12) == 0xffff);
-    mtk_he_fill_bss_basic(t, 0xfffa, MTK_HE_MAP_NONE);
+    mtk_he_fill_bss_basic(t, NULL, 0xfffa, MTK_HE_MAP_NONE);
     CHECK(mtk_he_le16(t + 10) == 0xffff);
     mtk_he_parse(want160, 28, &ap);
     ap.rx160 = 0xfff6;                                                                   // AP: stream 1 0-11, stream 2 0-9
