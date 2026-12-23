@@ -493,14 +493,10 @@ IOReturn WTLWirelessNativeIf::setWCL_ASSOCIATE(apple80211AssocCandidates *d) {
         memcpy(p.bssid, b + 0x21c, 6);
         if ((p.bssid[0] & 1) || !(p.bssid[0] | p.bssid[1] | p.bssid[2] | p.bssid[3] | p.bssid[4] | p.bssid[5])) bzero(p.bssid, 6);
     }
-    if (assocTraced < 8) {
-        if (nativeDbgMac())
-            nativeTrace(ctl, "assoc:candidates %u bssid %s rest %02x%02x%02x%02x%02x%02x %02x%02x%02x%02x%02x%02x",
-                        nCand, nativeMac(p.bssid).s,
-                        b[0x222], b[0x223], b[0x224], b[0x225], b[0x226], b[0x227], b[0x228], b[0x229], b[0x22a], b[0x22b], b[0x22c], b[0x22d]);
-        else
-            nativeTrace(ctl, "assoc:candidates %u bssid %s", nCand, nativeMac(p.bssid).s);
-    }
+    if (assocTraced < 8)
+        nativeTrace(ctl, "assoc:candidates %u bssid %s rest %02x%02x%02x%02x%02x%02x %02x%02x%02x%02x%02x%02x",
+                    nCand, nativeMac(p.bssid).s,
+                    b[0x222], b[0x223], b[0x224], b[0x225], b[0x226], b[0x227], b[0x228], b[0x229], b[0x22a], b[0x22b], b[0x22c], b[0x22d]);
     int rc = -2;
     if (coreLoop->runAction(gatedJoin, this, &p, &rc) != kIOReturnSuccess) rc = -2;
     bzero(&p, sizeof(p));

@@ -457,7 +457,7 @@ void WTLWireless::bssAge() {
     }
 }
 
-// MtkScan property: ssid/channel/rssi/security per network (no BSSIDs, so ioreg dumps need no redaction)
+// MtkScan property: ssid/channel/rssi/security per network (no BSSIDs; SSIDs shortened via MtkPriv.h unless mtkdbgmac=1)
 void WTLWireless::publishScan() {
     static const char *secName[] = {"open", "wep", "wpa", "wpa2"};
     static char list[1536];
