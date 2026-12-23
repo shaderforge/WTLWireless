@@ -308,7 +308,7 @@ uint32_t WTLWireless::coreChannels2(mtk_chan *list, uint32_t max) {
 
 // The channels of the current country: 2.4 GHz first (*n2 of them), flags (CHAN_*) per channel when asked
 uint32_t WTLWireless::domainChannels(uint8_t *ch, uint32_t *flags, uint32_t *n2) {
-    return mtk_reg_channels(country, regDb, ch, flags, n2, nullptr);
+    return mtk_reg_channels(country, regDb, clcResult >= 0, ch, flags, n2, nullptr);
 }
 
 // Upsert one BSS by BSSID: the newest beacon's fixed fields and elements, its security, when it was last seen.
@@ -563,6 +563,7 @@ int WTLWireless::hwInit(bool keepMac) {
 
 // mt7925_regd_update order: CLC country tables, the channel domain (mt7925_mcu_set_channel_domain), the per-rate limits
 int WTLWireless::domainStage() {
+    powerStage(false);
     static uint8_t dom[16 + 8 * 48];
     bzero(dom, sizeof(dom));
     uint8_t ch[48];
@@ -574,7 +575,6 @@ int WTLWireless::domainStage() {
     dom[12] = (uint8_t)n2; dom[13] = (uint8_t)(n - n2); dom[14] = 0;
     uint8_t *w = dom + 16;
     for (uint32_t i = 0; i < n; i++, w += 8) { put16(w, ch[i]); put32(w + 4, fl[i]); }
-    powerStage(false);
     int rc = uniCmd(UNI_SET_DOMAIN_INFO, dom, (uint32_t)(w - dom), false, nullptr, 0, nullptr);
     setNum("MtkW4Domain", (uint32_t)rc);
     powerStage(true);

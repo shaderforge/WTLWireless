@@ -176,7 +176,7 @@ int main(int argc, char **argv) {
         // 5. a new country: channel domain, CLC and per-rate power again
         hw_trace("PHASE country");
         Core::opSetCountry(d, "DE");
-        tickUntil(d, 400, [&] { return !d->countryPending; });
+        tickUntil(d, 400, [&] { return !d->regCs.pending; });
 
         // 6. register windows: first and last word of every fixed window, the L1 and L2 remap paths, a direct offset
         hw_trace("PHASE regmap");

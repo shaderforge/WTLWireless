@@ -37,12 +37,25 @@ def parse(text):
 def masks(rules):
     allow = noir = radar = 0
     for i, (ch, f) in enumerate(CHANS):
+        matched = None
         for lo, hi, bw, fl in rules:
             if lo <= f - 10 and f + 10 <= hi and bw >= 20:
-                allow |= 1 << i
-                if fl & {'NO-IR', 'PASSIVE-SCAN', 'NO-IBSS'}: noir |= 1 << i
-                if 'DFS' in fl: radar |= 1 << i
+                matched = fl
                 break
+        if matched is None:
+            # Match cfg80211 handle_channel(): a 20 MHz channel (e.g. ch 144 at 5720 MHz) may span two touching rules
+            for lo1, hi1, bw1, fl1 in rules:
+                if lo1 <= f - 10 < hi1 < f + 10 and bw1 >= 20:
+                    for lo2, hi2, bw2, fl2 in rules:
+                        if lo2 == hi1 and f + 10 <= hi2 and bw2 >= 20:
+                            matched = fl1 | fl2
+                            break
+                    if matched is not None:
+                        break
+        if matched is not None:
+            allow |= 1 << i
+            if matched & {'NO-IR', 'PASSIVE-SCAN', 'NO-IBSS'}: noir |= 1 << i
+            if 'DFS' in matched: radar |= 1 << i
     return allow, noir, radar
 
 def main():

@@ -1158,7 +1158,8 @@ int WTLWireless::opSetCountry(void *core, const char alpha2[2]) {
 void WTLWireless::countryService() {
     if (!regCs.pending || fwDead) return;
     bool busy = (joinState && !(linkUp && portOpen)) || (scanStartedAt && !scanDone);
-    if (!mtk_reg_cs_service(&regCs, fwDead ? 1 : 0, busy ? 1 : 0, 0, 0)) {
+    // awdl_up / defer_awdl are passed 0, 0 until AWDL is wired into the core
+    if (mtk_reg_cs_service(&regCs, fwDead ? 1 : 0, busy ? 1 : 0, 0, 0) != MTK_REG_APPLY) {
         countryDiag();
         return;
     }

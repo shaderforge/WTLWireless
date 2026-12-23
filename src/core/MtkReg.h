@@ -4,16 +4,17 @@
 // host-tested in tests/mtk_reg_test.c.
 //
 // Channels: wireless-regdb (MtkRegDb.h, generated) as Linux uses it, so the firmware gets what mt76 hands it from cfg80211
-// in mt7925_mcu_set_channel_domain: the usable 20 MHz channels with NO_IR / RADAR. CH and the other ETSI countries keep
-// 149-165 active (SRD band 5725-5875 MHz, 25 mW; the CLC table of the firmware carries the power) and 12/13 active; 144
-// is not usable there. Two rules stay from the old table: 52-144 are always passive + radar (the firmware never probes
-// on DFS channels), and a country regdb does not know ("00", "XZ", unknown) keeps the old table. Boot-arg mtkregdb=0
-// brings the old table back for every country (Z1b3 counter-test: non-FCC -> 12/13 and 149-165 passive).
+// in mt7925_mcu_set_channel_domain: the usable 20 MHz channels with NO_IR / RADAR (including channels such as 144 that
+// span two touching rules). CH and the other ETSI countries keep 149-165 active when the firmware has a CLC table to
+// carry the 25 mW SRD limit; chips without a CLC table (e.g. MT7927, has_clc == 0) keep 149-165 passive in non-FCC
+// countries so flat 23 dBm is not probed on SRD channels. Two rules stay from the old table: 52-144 are always passive
+// + radar (the firmware never probes on DFS channels), and a country regdb does not know ("00", "XZ", unknown) keeps the
+// old table. Boot-arg mtkregdb=0 brings the old table back for every country.
 //
 // When: a country change reloads CLC, the channel domain and the SKU tables (domainStage, three MCU commands). That waits
-// for a quiet moment as before (no join in flight, no scan) and, new, while awdl0's data path is up it is deferred, not
-// dropped: AWDL's slots on 6 / 44 / 149 must not see a domain reload under them (Z1b3). It goes out once AWDL is down.
-// A request that returns to the country in force while deferred is simply settled.
+// for a quiet moment as before (no join in flight, no scan) and supports optional AWDL deferral (awdl_up / defer_awdl,
+// currently passed 0, 0 by the core until AWDL is wired in). A request that returns to the country in force while
+// deferred is simply settled.
 #ifndef MTK_REG_H
 #define MTK_REG_H
 
@@ -50,12 +51,14 @@ static inline int mtk_reg_find(const char cc[2]) {
 }
 
 // The channels of country cc: 2.4 GHz first (*n2 of them), flags per channel (MTK_REG_F_*) when flags is not NULL. ch and
-// flags hold MTK_REG_MAX_CH entries. *src (optional) says which table was used. Returns the number of channels.
-static inline uint32_t mtk_reg_channels(const char cc[2], int use_regdb, uint8_t *ch, uint32_t *flags, uint32_t *n2, int *src) {
+// flags hold MTK_REG_MAX_CH entries. has_clc == 0 keeps 149-165 passive in non-FCC countries when the firmware has no CLC
+// table to cap SRD transmit power. *src (optional) says which table was used. Returns the number of channels.
+static inline uint32_t mtk_reg_channels(const char cc[2], int use_regdb, int has_clc, uint8_t *ch, uint32_t *flags, uint32_t *n2, int *src) {
     uint32_t n = 0;
     int idx = use_regdb ? mtk_reg_find(cc) : -1;
     if (idx >= 0) {
         const struct mtk_regdb_pat *p = &mtk_regdb_pats[mtk_regdb_ccs[idx].pat];
+        int fcc = mtk_reg_fcc(cc);
         *n2 = 0;
         for (uint32_t i = 0; i < MTK_REGDB_NCH; i++) {
             if (!((p->allow >> i) & 1u)) continue;
@@ -63,6 +66,7 @@ static inline uint32_t mtk_reg_channels(const char cc[2], int use_regdb, uint8_t
             uint32_t f = 0;
             if ((p->noir >> i) & 1u) f |= MTK_REG_F_NO_IR;
             if (((p->radar >> i) & 1u) || mtk_reg_is_dfs(c)) f |= MTK_REG_F_NO_IR | MTK_REG_F_RADAR;
+            if (!has_clc && !fcc && c >= 149) f |= MTK_REG_F_NO_IR;
             ch[n] = c;
             if (flags) flags[n] = f;
             n++;
