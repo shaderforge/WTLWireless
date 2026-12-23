@@ -13,6 +13,10 @@
 // joinService: ROC, auth, assoc, 4-way handshake, up) and a connection manager (cmService) that picks the
 // wanted network (ops table v2 / user client) or an allow-listed open one from the BSS cache. The RX path
 // never issues firmware commands; everything here runs on the tick or the bring-up thread.
+// Z1b (boot-arg mtkhe): HE joins. The element, TLV bodies and gates live in MtkHe.h (host tested); here only the calls,
+// each behind heArg / joinHePass / heActive, so with mtkhe absent every frame and firmware message is unchanged.
+// M7 O5.2a (boot-arg mtk160): 160 MHz on 5 GHz for HE joins. Decisions and fallback state in MtkHe160.h (host tested); here
+// only the calls, each behind join160Pass / he160Active, which mtk160=0 never sets.
 
 #include "WTLWireless.hpp"
 #include "MtkCrypto.h"
@@ -117,6 +121,7 @@ void WTLWireless::parseAp() {
         }
     }
     if (tgtCh <= 14) apVht = false;
+    apHe = heArg && mtk_he_parse(tgtIe, tgtIeLen, &apHeInfo);
     apNss = (apRxMcs[1] || (apVht && ((apVhtRx >> 2) & 3) != 3)) ? 2 : 1;
     chBw = 0;
     chCenter = tgtCh;
@@ -134,6 +139,10 @@ void WTLWireless::parseAp() {
         if (chBw == 1 && (apHtOp & 3)) chCenter = (apHtOp & 3) == 1 ? tgtCh + 2 : tgtCh - 2;
         else chBw = 0;
     }
+    // M7 O5.2a: the width the AP operates at (HT / VHT / HE Operation). chBw stays at most 80 MHz here; the association
+    // switches it to 160 only when the 160 MHz request was accepted (joinService).
+    ap160W = ap160C80 = ap160C160 = 0;
+    if (he160Arg && tgtCh > 14) ap160W = mtk_op_width5(tgtIe, tgtIeLen, tgtCh, &ap160C80, &ap160C160);
 }
 
 int WTLWireless::bssInfo(bool enable) {
@@ -152,6 +161,7 @@ int WTLWireless::bssInfo(bool enable) {
     b[24] = 1;                                  // dtim_period
     b[25] = tgtCh > 14 ? (uint8_t)(0x01 | (htActive ? 0x10 : 0) | (vhtActive ? 0x20 : 0))     // A | AN | AC
                        : (uint8_t)(0x02 | 0x04 | (htActive ? 0x08 : 0));                      // B | G | GN
+    if (heActive) b[25] |= tgtCh > 14 ? MTK_HE_PHYMODE_AX_5G : MTK_HE_PHYMODE_AX_24G;
     put16(b + 26, AP_WCID);
     put16(b + 28, tgtCh > 14 ? 3 : 1);          // nonht_basic_phy: OFDM / ERP
     uint8_t *s = m.tlv(16, 8);                  // UNI_BSS_INFO_SEC (mt7925_mcu_bss_sec_tlv): mode, status, cipher
@@ -172,6 +182,11 @@ int WTLWireless::bssInfo(bool enable) {
     uint8_t *f = m.tlv(23, 20);                 // UNI_BSS_INFO_IFS_TIME
     f[4] = 1;
     put16(f + 8, 9);
+    if (enable && heActive) {                   // mt7925_mcu_add_bss_info order: ..., IFS, HE_BASIC, BSS_COLOR, RLM
+        mtk_he_fill_bss_basic(m.tlv(MTK_HE_BSS_TAG_BASIC, MTK_HE_BSS_BASIC_LEN), mtk_he_own_map(2),
+                              he160Active ? mtk_he_own_map(2) : (uint16_t)MTK_HE_MAP_NONE);
+        mtk_he_fill_bss_color(m.tlv(MTK_HE_BSS_TAG_COLOR, MTK_HE_BSS_COLOR_LEN), &apHeInfo);
+    }
     if (enable) {
         uint8_t *rl = m.tlv(2, 16);             // UNI_BSS_INFO_RLM (mt7925_mcu_bss_rlm_tlv)
         uint8_t bw = htActive ? chBw : 0, center = bw ? chCenter : tgtCh;
@@ -184,6 +199,7 @@ int WTLWireless::bssInfo(bool enable) {
         rl[12] = tgtCh > 14 ? 2 : 1;
     }
     int rc = uniCmd(UNI_BSS_INFO_UPDATE, m.b, m.n, false, nullptr, 0, nullptr);
+    bssLastStatus = uniCmdLastStatus;
     edca();
     return rc;
 }
@@ -237,10 +253,11 @@ int WTLWireless::staRec(uint8_t state, bool newly, uint16_t aidArg) {
     put16(b + 10, aidArg);
     memcpy(b + 12, tgtBssid, 6);
     put16(b + 18, newly ? 3 : 1);               // EXTRA_INFO_VER | NEW
-    bool ht = state && htActive, vht = state && vhtActive;
+    bool ht = state && htActive, vht = state && vhtActive, he = state && heActive;
     uint8_t *p = m.tlv(0x15, 12);               // STA_REC_PHY
     put16(p + 4, apBasic);
     p[6] = (uint8_t)((1u << 3) | (ht ? 1u << 4 : 0) | (vht ? 1u << 5 : 0));   // PHY_TYPE_BIT_OFDM | HT | VHT
+    if (he) p[6] |= MTK_HE_PHY_TYPE_BIT;
     if (ht) {
         uint8_t af = apAmpdu & 3, mm = (apAmpdu >> 2) & 7;
         if (vht && ((apVhtCap >> 23) & 7) > af) af = (apVhtCap >> 23) & 7;
@@ -255,10 +272,13 @@ int WTLWireless::staRec(uint8_t state, bool newly, uint16_t aidArg) {
     }
     if (vht) {
         uint8_t *v = m.tlv(10, 16);             // STA_REC_VHT
-        put32(v + 4, apVhtCap & (0x3 | 0x10 | 0x20 | 0x80 | 0x700 | (7u << 23)));
+        uint32_t vc = apVhtCap & (0x3 | 0x10 | 0x20 | 0x80 | 0x700 | (7u << 23));
+        if (he160Active) vc |= MTK_VHT_CAP_WIDTH_160 | (apVhtCap & MTK_VHT_CAP_SGI_160);   // O5.2a: 160 MHz, no 80+80
+        put32(v + 4, vc);
         put16(v + 8, (uint16_t)(apVhtRx | 0xfff0));       // streams 3-8 not supported
         put16(v + 10, (uint16_t)(apVhtTx | 0xfff0));
     }
+    if (he) mtk_he_fill_sta_v2(m.tlv(MTK_HE_STA_TAG_V2, MTK_HE_STA_V2_LEN), &apHeInfo, mtk_he_own_map(2), he160Active);   // after VHT (no AMSDU TLV here)
     uint8_t *ra = m.tlv(1, 16);                 // STA_REC_RA
     put16(ra + 4, (uint16_t)(apSupp << 6));     // RA_LEGACY_OFDM
     if (ht) { ra[6] = apRxMcs[0]; ra[7] = apNss > 1 ? apRxMcs[1] : 0; }   // HT MCS the AP can receive
@@ -403,7 +423,8 @@ void WTLWireless::hwPrep() {
 // the RSN element for a WPA2-PSK target (after the rates, before HT Capabilities: 802.11 element order), and with
 // ht the HT and VHT capabilities of the MT7925 (mt7925/init.c, 2 streams, no beamforming, no A-MSDU above
 // 3839 bytes) plus the WMM information element.
-uint8_t *WTLWireless::assocIes(uint8_t *p, bool ht) {
+// w160 (M7 O5.2a, only with he): VHT Supported Channel Width Set 1 + SGI 160 and the HE element with 160 MHz.
+uint8_t *WTLWireless::assocIes(uint8_t *p, bool ht, bool he, bool w160) {
     uint16_t cap = tgtCh > 14 ? 0x0401 : 0x0421;
     if (tgtRsn) cap |= 0x0010;                  // Privacy
     put16(p, cap); p += 2;
@@ -427,16 +448,153 @@ uint8_t *WTLWireless::assocIes(uint8_t *p, bool ht) {
     p += 26;
     if (apVht) {
         *p++ = 191; *p++ = 12;                  // VHT Capabilities
-        put32(p, 0x10 | 0x20 | 0x80 | 0x100 | (7u << 23));                // RXLDPC, SGI80, TX STBC, RX STBC 1, A-MPDU 1 MB
+        put32(p, 0x10 | 0x20 | 0x80 | 0x100 | (7u << 23) |               // RXLDPC, SGI80, TX STBC, RX STBC 1, A-MPDU 1 MB
+                 (w160 && he ? MTK_VHT_CAP_WIDTH_160 | MTK_VHT_CAP_SGI_160 : 0u));   // O5.2a: 160 MHz, SGI 160
         put16(p + 4, 0xfffa);                   // RX MCS 0-9, 2 streams
         put16(p + 6, 0);
         put16(p + 8, 0xfffa);                   // TX MCS 0-9, 2 streams
         put16(p + 10, 0);
         p += 12;
     }
+    if (he) {                                   // Z1b: HE Capabilities after VHT, before the WMM vendor element
+        mtk_he_own own = { (uint8_t)(tgtCh > 14), (uint8_t)(maxBw >= 1), 2, (uint8_t)(w160 ? 1 : 0) };
+        p += mtk_he_cap_ie(p, &own);
+    }
     static const uint8_t wmm[9] = {0xdd, 0x07, 0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00};   // WMM information
     memcpy(p, wmm, 9);
     return p + 9;
+}
+
+// ---------------------------------------------------------------- Z1b HE helpers
+
+bool WTLWireless::heJoinAllowed() const {
+    return mtk_he_join_allowed(heArg, chip && chip->id == 0x7925 && chip->he, fwHe, heBlocked, tgtCh, he24, apHe, joinHtPass) != 0;
+}
+
+void WTLWireless::heModePublish() {
+    char s[160];
+    bool chipHe = chip && chip->id == 0x7925 && chip->he;
+    const char *why = !chipHe ? "off: not an MT7925 with HE" : fwHe == 0 ? "off: firmware PHY capability says no HE"
+                      : heBlocked ? "off: blocked after a firmware error on an HE record" : nullptr;
+    if (why) snprintf(s, sizeof(s), "%s (mtkhe=%u)", why, heArg);
+    else snprintf(s, sizeof(s), "%s, %s, fw he %s", heArg == MTK_HE_ON ? "on, 11ax capability announced" : "on, joins only (no capability bit)",
+                  he24 ? "2.4 + 5 GHz" : "5 GHz", fwHe == MTK_HE_FW_UNKNOWN ? "not reported" : "yes");
+    setProperty("MtkHeMode", s);
+    if (fwPhyCapLen) {
+        char h[2 * sizeof(fwPhyCap) + 1];
+        for (uint8_t i = 0; i < fwPhyCapLen; i++) snprintf(h + 2 * i, 3, "%02x", fwPhyCap[i]);
+        setProperty("MtkHeFwPhyCap", h);
+    }
+}
+
+// After the association records of an HE link: a refused or failed BSS_INFO / STA_REC means the firmware did not take the
+// HE TLVs (mt7925 2026-01 series: ignored MCU results led to TX hangs). Send both again without HE, and no HE joins until the
+// driver starts again. The AP keeps us as an HE station; transmitting HT/VHT to it is allowed.
+// M7 O5.2a: on a 160 MHz link the same error holds 160 MHz off until restart instead, and returns true: the caller leaves the AP
+// and the manager rejoins at 80 MHz (the AP took our 160 MHz capabilities, so staying at 80 here would leave it sending 160).
+bool WTLWireless::heAfterRecords(int bssRc, uint32_t bssSt, int staRc, uint32_t staSt) {
+    if (!bssRc && !bssSt && !staRc && !staSt) {
+        setNum("MtkHeJoinOk", ++heJoinOk);
+        return false;
+    }
+    heMcuLast = bssRc || bssSt ? (bssSt ? bssSt : (uint32_t)bssRc) : (staSt ? staSt : (uint32_t)staRc);
+    if (he160Active) {
+        char d[64];
+        snprintf(d, sizeof(d), "MCU %s 0x%x", bssRc || bssSt ? "BSS_INFO" : "STA_REC", heMcuLast);
+        he160Active = false;
+        chBw = MTK_OPW_80;
+        chCenter = ap160C80;
+        he160Fallback(MTK_160_FB_MCU, d);
+        return true;
+    }
+    setNum("MtkHeMcuErr", ++heMcuErr);
+    setNum("MtkHeMcuErrLast", heMcuLast);
+    heActive = false;
+    heBlocked = true;
+    heModePublish();
+    setNum("MtkW5BssUp", (uint32_t)bssInfo(true));
+    setNum("MtkW5StaAssoc", (uint32_t)staRec(2, false, aid));
+    step("Z1b: firmware refused the HE records, link continues as VHT/HT, HE off until restart");
+    return false;
+}
+
+// ---------------------------------------------------------------- M7 O5.2a 160 MHz helpers
+
+// For the join being started (after parseAp and the HT / HE pass decisions): offer 160 MHz or not, and why
+void WTLWireless::he160Decide() {
+    join160Pass = false;
+    he160Active = false;
+    if (!he160Arg) return;
+    bool chip160 = chip && chip->maxBw >= MTK_BW_160 && maxBw >= MTK_BW_80;
+    bool heJoin = joinHtPass && joinHePass && apVht && tgtCh > 14;
+    he160Why = mtk_he160_decide(he160Arg, chip160, heJoin, ap160W, apVht ? apVhtCap : 0, apHe ? apHeInfo.phy[0] : 0,
+                                apHe ? apHeInfo.rx160 : (uint16_t)MTK_HE_MAP_NONE, mtk_he160_blocked(&he160Fb, tgtBssid, ticks));
+    join160Pass = he160Why == MTK_160_OK;
+    if (join160Pass) he160Joins++;
+    char s[128];
+    snprintf(s, sizeof(s), "join ch %u: %s (AP width %u, center80 %u, center160 %u, rx160 %04x)", tgtCh, mtk_160_reason(he160Why),
+             ap160W == MTK_OPW_160 ? 160u : ap160W == MTK_OPW_80 ? 80u : ap160W == MTK_OPW_40 ? 40u : 20u, ap160C80, ap160C160,
+             apHe ? apHeInfo.rx160 : 0xffffu);
+    he160Publish(s);
+}
+
+// MtkHe160: state, counters, the hold in force (no BSSIDs)
+void WTLWireless::he160Publish(const char *state) {
+    if (!he160Arg) return;
+    char hold[64] = "none";
+    uint32_t now = ticks;
+    if (he160Fb.perm) snprintf(hold, sizeof(hold), "%s, until restart", mtk_160_fb_name(he160Fb.why));
+    else if (he160Fb.until && (int32_t)(now - he160Fb.until) < 0)
+        snprintf(hold, sizeof(hold), "%s, %u s left", mtk_160_fb_name(he160Fb.why), (he160Fb.until - now) / 1000);
+    else if (he160Fb.refusedSet) snprintf(hold, sizeof(hold), "refused by one AP, until restart");
+    char s[400];
+    snprintf(s, sizeof(s), "%s; joins160 %u ok %u assoc-fallback %u; holds refused %u mcu %u csa %u early %u (strikes %u); "
+             "csa seen %u; hold %s; fw max_bw %u",
+             state, he160Joins, he160JoinOk, he160AssocFallback, he160Fb.count[MTK_160_FB_REFUSED], he160Fb.count[MTK_160_FB_MCU],
+             he160Fb.count[MTK_160_FB_CSA], he160Fb.count[MTK_160_FB_EARLY], he160Fb.strikes, he160CsaSeen, hold,
+             fwPhyCapLen > 3 ? fwPhyCap[3] : 0xffu);
+    setProperty("MtkHe160", s);
+}
+
+void WTLWireless::he160Fallback(int why, const char *detail) {
+    mtk_he160_fallback(&he160Fb, why, tgtBssid, ticks);
+    char s[160];
+    snprintf(s, sizeof(s), "fallback 80 MHz: %s (%s)", mtk_160_fb_name(why), detail ? detail : "");
+    step(s);
+    he160Publish(s);
+}
+
+// A 160 MHz link ended on its own (deauth, stall, handshake failure): two short ones in a row hold 160 MHz off for a while
+void WTLWireless::he160LinkEnded() {
+    if (!he160Active) return;
+    uint32_t upMs = joinState == 5 ? ticks - he160UpAt : 0;
+    if (mtk_he160_link_end(&he160Fb, upMs, tgtBssid, ticks)) he160Fallback(MTK_160_FB_EARLY, "two 160 MHz links ended early");
+    else {
+        char s[64];
+        snprintf(s, sizeof(s), "160 MHz link ended after %u ms", upMs);
+        he160Publish(s);
+    }
+}
+
+// From bssNote (RX path, no firmware commands): a beacon of the AP we are associated to. A (extended) channel switch
+// announcement, or (on a 160 MHz link) a beacon that no longer says 160 MHz at our center / primary, is noted for the tick.
+void WTLWireless::he160NoteBeacon(const MtkBss &b) {
+    if (!he160Arg || joinState != 5 || he160BcnEvent) return;
+    uint8_t nc = 0, cnt = 0;
+    if (mtk_csa_find(b.ie, b.ieLen, &nc, &cnt)) {
+        he160CsaCh = nc;
+        he160CsaCount = cnt;
+        he160BcnEvent = 1;
+        return;
+    }
+    if (!he160Active) return;
+    uint8_t c80 = 0, c160 = 0;
+    uint8_t w = mtk_op_width5(b.ie, b.ieLen, b.ch, &c80, &c160);
+    if (b.ch != tgtCh || w != MTK_OPW_160 || c160 != chCenter) {
+        he160CsaCh = b.ch;
+        he160CsaCount = w;
+        he160BcnEvent = 2;
+    }
 }
 
 // ---------------------------------------------------------------- join machine (tick)
@@ -465,7 +623,7 @@ void WTLWireless::sendAuth() {
 void WTLWireless::sendAssoc() {
     uint8_t f[320];
     mgmtHeader(f, 0x00);
-    uint8_t *p = assocIes(f + 24, joinHtPass);
+    uint8_t *p = assocIes(f + 24, joinHtPass, joinHtPass && joinHePass, joinHtPass && joinHePass && join160Pass);
     mgmtLen = 0;
     wantFc = 0x10;
     if (txMgmt(f, (uint32_t)(p - f), 0)) assocTx++;
@@ -495,6 +653,7 @@ bool WTLWireless::joinStart(int idx) {
     tgtFound = true;
     memcpy(cmLastBssid, tgtBssid, 6);
     htActive = vhtActive = false;
+    heActive = false;
     aid = 0;
     wantFc = 0;
     mgmtLen = 0;
@@ -511,6 +670,16 @@ bool WTLWireless::joinStart(int idx) {
     setNum("MtkW5Roc", (uint32_t)roc(true));
     rocHeld = true;
     joinHtPass = htOn && apHt;
+    joinHePass = heJoinAllowed();
+    he160Decide();                              // M7 O5.2a: join160Pass (never with mtk160=0)
+    if (heArg) {
+        char hs[160];
+        snprintf(hs, sizeof(hs), "he %d op %d mac %02x%02x%02x%02x%02x%02x phy0 %02x rx80 %04x tx80 %04x params %06x color %02x basic %04x pass %d",
+                 apHeInfo.cap, apHeInfo.op, apHeInfo.mac[0], apHeInfo.mac[1], apHeInfo.mac[2], apHeInfo.mac[3], apHeInfo.mac[4],
+                 apHeInfo.mac[5], apHeInfo.phy[0], apHeInfo.rx80, apHeInfo.tx80, apHeInfo.op_params, apHeInfo.color_info,
+                 apHeInfo.basic_mcs, joinHePass);
+        setProperty("MtkHeApCap", hs);
+    }
     joinTries = 0;
     joinState = 1;
     joinDeadline = ticks + JOIN_ROC_TICKS;
@@ -561,6 +730,24 @@ void WTLWireless::joinService() {
             if (joinHtPass) setNum("MtkW8AssocHtStatus", st);
             setNum("MtkW5AssocStatus", st);
             if (st) {
+                if (join160Pass) {              // O5.2a: the AP refused the 160 MHz request: the same HE request at 80 MHz
+                    join160Pass = false;
+                    he160AssocFallback++;
+                    char d[32];
+                    snprintf(d, sizeof(d), "assoc status %u", st);
+                    he160Fallback(MTK_160_FB_REFUSED, d);
+                    joinTries = 0;
+                    sendAssoc();
+                    return;
+                }
+                if (joinHePass) {               // Z1b: the AP refused the HE request: the same HT/VHT request without HE
+                    joinHePass = false;
+                    setNum("MtkHeJoinFallback", ++heJoinFallback);
+                    setNum("MtkHeAssocStatus", st);
+                    joinTries = 0;
+                    sendAssoc();
+                    return;
+                }
                 if (joinHtPass) { joinHtPass = false; joinTries = 0; sendAssoc(); return; }   // legacy retry
                 joinFail(MTK_JOIN_ASSOC_REJECT);
                 return;
@@ -568,22 +755,36 @@ void WTLWireless::joinService() {
             aid = a;
             htActive = joinHtPass;
             vhtActive = joinHtPass && apVht;
+            heActive = joinHtPass && joinHePass;
+            he160Active = heActive && join160Pass;
+            if (he160Active) { chBw = MTK_OPW_160; chCenter = ap160C160; }   // O5.2a: RLM, VHT opmode and reports at 160
             setNum("MtkW5Aid", aid);
             setNum("MtkW5AuthTx", authTx);
             setNum("MtkW5AssocTx", assocTx);
             {
-                static const char *bwName[3] = {"20", "40", "80"};
+                static const char *bwName[4] = {"20", "40", "80", "160"};
                 char mode[64];
-                snprintf(mode, sizeof(mode), "%s, %u MHz, %u stream%s", vhtActive ? "VHT" : htActive ? "HT" : "legacy 11a/g",
-                         htActive ? (chBw == 2 ? 80 : chBw == 1 ? 40 : 20) : 20, htActive ? apNss : 1, htActive && apNss > 1 ? "s" : "");
+                snprintf(mode, sizeof(mode), "%s, %u MHz, %u stream%s", heActive ? "HE" : vhtActive ? "VHT" : htActive ? "HT" : "legacy 11a/g",
+                         htActive ? (chBw == 3 ? 160 : chBw == 2 ? 80 : chBw == 1 ? 40 : 20) : 20, htActive ? apNss : 1, htActive && apNss > 1 ? "s" : "");
                 setProperty("MtkW8Mode", mode);
                 char ap[96];
                 snprintf(ap, sizeof(ap), "ht %d cap %04x ampdu %02x mcs %02x%02x op %02x vht %d cap %08x rx %04x tx %04x bw %s ctr %u",
                          apHt, apHtCap, apAmpdu, apRxMcs[0], apRxMcs[1], apHtOp, apVht, apVhtCap, apVhtRx, apVhtTx, bwName[chBw], chCenter);
                 setProperty("MtkW8Ap", ap);
             }
-            setNum("MtkW5BssUp", (uint32_t)bssInfo(true));
-            setNum("MtkW5StaAssoc", (uint32_t)staRec(2, false, aid));
+            {
+                int bssRc = bssInfo(true);
+                uint32_t bssSt = bssLastStatus;
+                setNum("MtkW5BssUp", (uint32_t)bssRc);
+                int staRc = staRec(2, false, aid);
+                uint32_t staSt = uniCmdLastStatus;
+                setNum("MtkW5StaAssoc", (uint32_t)staRc);
+                if (heActive && heAfterRecords(bssRc, bssSt, staRc, staSt)) {
+                    linkUp = true;              // O5.2a: associated with 160 MHz capabilities: deauthenticate, rejoin at 80
+                    joinFail(MTK_JOIN_ASSOC_REJECT);
+                    return;
+                }
+            }
             if (!tgtRsn) { roc(false); rocHeld = false; }   // WPA2: joinUp releases it (mt76 fddc43d)
             linkUp = true;
             joinedOnce = true;
@@ -600,6 +801,19 @@ void WTLWireless::joinService() {
         }
         if ((int32_t)(ticks - joinPhaseEnd) >= 0) {
             if (joinTries < JOIN_TRIES) sendAssoc();
+            else if (join160Pass) {             // O5.2a: no answer to the 160 MHz request: HE at 80 MHz first
+                join160Pass = false;
+                he160AssocFallback++;
+                he160Fallback(MTK_160_FB_REFUSED, "no answer to the 160 MHz request");
+                joinTries = 0;
+                sendAssoc();
+            }
+            else if (joinHePass) {              // Z1b: no answer to the HE request: HT/VHT without HE first
+                joinHePass = false;
+                setNum("MtkHeJoinFallback", ++heJoinFallback);
+                joinTries = 0;
+                sendAssoc();
+            }
             else if (joinHtPass) { joinHtPass = false; joinTries = 0; sendAssoc(); }   // no answer to the HT request: legacy, as 0.8.0
             else joinFail(MTK_JOIN_ASSOC_TIMEOUT);
         }
@@ -624,6 +838,17 @@ void WTLWireless::joinUp() {
     rejoinPending = false;
     cmResult(MTK_JOIN_OK);
     reportLink();
+    if (he160Active) {
+        he160UpAt = ticks;
+        he160JoinOk++;
+        char hs[64];
+        snprintf(hs, sizeof(hs), "active: HE 160 MHz, ch %u center %u", tgtCh, chCenter);
+        he160Publish(hs);
+    } else if (he160Arg && heActive) {
+        char hs[96];
+        snprintf(hs, sizeof(hs), "up at %s MHz: %s", chBw == 2 ? "80" : chBw == 1 ? "40" : "20", mtk_160_reason(he160Why));
+        he160Publish(hs);
+    }
     char shown[33], s[96];
     safeSsid(tgtSsid, tgtSsidLen, shown);
     snprintf(s, sizeof(s), "W5 pass: associated to %s (ch %u, aid %u, %s)", shown, tgtCh, aid, tgtRsn ? "wpa2, keys installed" : "open");
@@ -631,6 +856,7 @@ void WTLWireless::joinUp() {
 }
 
 void WTLWireless::joinFail(uint32_t result) {
+    if (he160Active && result != MTK_JOIN_ASSOC_REJECT) he160LinkEnded();   // a 160 MHz link that did not make it (handshake)
     joinTeardown(linkUp ? REASON_LEAVING : 0);
     lastResult = result;
     joinFailures++;
@@ -654,6 +880,8 @@ void WTLWireless::joinTeardown(uint16_t reason) {
     linkUp = false;
     portOpen = false;
     joinState = 0;
+    he160Active = false;                        // O5.2a: the next join decides again (chBw is set again by parseAp)
+    he160BcnEvent = 0;
     secReset();
     for (uint8_t t = 0; t < 8; t++) rxBaStop(t);
     freePkts(amsduHead);

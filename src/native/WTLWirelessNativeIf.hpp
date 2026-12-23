@@ -145,14 +145,17 @@ private:
     // post 0x37 + 0x31 from the next control poll. Set from setPOWER (controller, command gate) and taken in pollControl
     // (work queue timer): only through the __atomic builtins below.
     bool wclReadyPending = false;
+    bool wclReadyArgSet = false;               // boot-arg mtkwclready given: it wins over the Z1b2 default below
     uint32_t wclReadyPosts = 0;
     void postWclReady();
 public:
     void requestWclReady() { if (wclReadyEnabled) __atomic_store_n(&wclReadyPending, true, __ATOMIC_RELEASE); }   // controller: power on
+    const char *enableWclReadyForHe();         // Z1b2: with 11ax announced, post 0x37 + 0x31 on Tahoe too (unless mtkwclready=0)
 private:
     int32_t lqReported = -3;               // last ifnet link quality given to setLQM; -3 = never
     void reportLinkQuality(int32_t lq);
     uint32_t assocTraced = 0, linkStatusTraced = 0, linkStateTraced = 0, bssInfoTraced = 0, extBssTraced = 0, miscTraced = 0;
+    uint32_t ulofdmaSets = 0;                  // Z1b: SET 0x1cd accepted (only reached with 11ax announced)
     struct mtk_status *statusBuf = nullptr;  // filled under the core gate by gatedStatus
     struct mtk_bss_info *curBss = nullptr;   // the associated BSS, looked up in the cache by gatedFindBss
     static const uint32_t kJoinTimeoutPolls = 3000;   // 30 s at the 10 ms poll

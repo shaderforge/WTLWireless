@@ -603,6 +603,7 @@ void WTLWireless::tick() {
         uint32_t m2 = supp.m2;                  // before the teardown clears the supplicant
         bool wasUp = prev == 5;
         bool shortLink = wasUp && ticks - linkUpAt < 10000;
+        he160LinkEnded();                       // O5.2a: only on a 160 MHz link (two early losses hold 160 MHz off)
         joinTeardown(0);
         if (!wasUp) {
             // thrown out during the join: a deauth after our message 2 is the wrong-passphrase signature
@@ -623,6 +624,7 @@ void WTLWireless::tick() {
                  lastResult);
         step(s);
     }
+    if (he160BcnEvent) he160Service();
     secService();
     joinService();
     scanService();
@@ -645,6 +647,40 @@ void WTLWireless::tick() {
         step("W6 pass: en1 passing traffic");
     }
     if (ticks % 1000 == 0) publishW6();
+}
+
+// M7 O5.2a: our AP announced a channel switch, or its beacon left 160 MHz / our center while we were on it. The firmware
+// records describe the old channel and width, so instead of following (and hanging there): leave, hold 160 MHz off for a
+// while when the link was 160 MHz, and let the manager (or macOS) rejoin, after a scan, wherever the AP went.
+void WTLWireless::he160Service() {
+    uint8_t ev = he160BcnEvent;
+    he160BcnEvent = 0;
+    if (!ev || joinState != 5) return;
+    char d[64];
+    if (ev == 1) {
+        he160CsaSeen++;
+        snprintf(d, sizeof(d), "CSA to ch %u in %u beacons", he160CsaCh, he160CsaCount);
+    } else {
+        snprintf(d, sizeof(d), "beacon now ch %u width code %u", he160CsaCh, he160CsaCount);
+    }
+    bool was160 = he160Active;
+    if (was160) he160Fallback(MTK_160_FB_CSA, d);
+    else {
+        char s[96];
+        snprintf(s, sizeof(s), "channel switch on an 80 MHz link (%s), rejoining", d);
+        step(s);
+        he160Publish(s);
+    }
+    if (ev == 1 && he160CsaCh)                  // the cache entry follows the AP, so the rejoin goes there
+        for (int i = 0; i < nBss; i++)
+            if (!memcmp(bss[i].bssid, tgtBssid, 6)) { bss[i].ch = he160CsaCh; break; }
+    joinTeardown(3);                            // reason 3: leaving
+    lastResult = MTK_JOIN_AP_LEFT;
+    cmFails = 0;
+    rejoinAt = ticks + REJOIN_DELAY_TICKS;
+    rejoinPending = true;
+    scanWanted = true;
+    cmKick = true;
 }
 
 void WTLWireless::publishW6() {
@@ -672,6 +708,11 @@ void WTLWireless::publishW6() {
         snprintf(t, sizeof(t), "%08x %08x %08x %08x %08x %08x %08x %08x", txsLast[0], txsLast[1], txsLast[2], txsLast[3],
                  txsLast[4], txsLast[5], txsLast[6], txsLast[7]);
         setProperty("MtkW9TxsLast", t);
+        if (heArg) {
+            snprintf(t, sizeof(t), "he su %u ext %u tb %u mu %u, vht %u ht %u legacy %u, mcs10 %u mcs11 %u", txsMode[8], txsMode[9],
+                     txsMode[10], txsMode[11], txsMode[4], txsMode[2] + txsMode[3], txsMode[0] + txsMode[1], txsMcs[10], txsMcs[11]);
+            setProperty("MtkHeTxRateMode", t);
+        }
         setNum("MtkW9TxsAvgDelay", txsDelaySum / txsRecords);
         setNum("MtkW9TxsSeqSpan", txsSeqSpan);
     }
@@ -1003,6 +1044,13 @@ int WTLWireless::opGetChipInfo(void *core, mtk_chip_info *out) {
     r.bands = c->bands & (MTK_CAP_2G | MTK_CAP_5G);                   // 6 GHz needs SAE
     r.nss = c->nss < 2 ? c->nss : 2;                                  // the rate tables stop at two streams
     r.max_bw = c->maxBw < MTK_BW_80 ? c->maxBw : (uint8_t)MTK_BW_80;  // joinChannel uses 160 as 80
+    // M7 O5.2a: with mtk160=1 (and HE joins) the core joins at 160 MHz where the AP offers it: the front end reports 160 MHz
+    // scan results then. Without the boot-arg 80, as before.
+    if (self->he160Arg && self->heArg && c->maxBw >= MTK_BW_160 && self->maxBw >= MTK_BW_80) r.max_bw = MTK_BW_160;
+    // Z1b: 11ax may be announced (capability bit 143) only with mtkhe=1 on an MT7925 whose firmware reports HE. macOS reads the
+    // capabilities once per firmware load, so this is decided here, not per join; a join that falls back to VHT shows in
+    // MtkHeJoinFallback / MtkHeMcuErr.
+    r.he = (uint8_t)mtk_he_advertise(self->heArg, c->id == 0x7925 && c->he, self->fwHe);
     uint32_t n = out->size < sizeof(r) ? out->size : (uint32_t)sizeof(r);
     r.size = n;
     memcpy(out, &r, n);
@@ -1061,22 +1109,27 @@ void WTLWireless::opSetEnabled(void *core, int enabled) {
 static const uint16_t kRate20[10] = { 65, 130, 195, 260, 390, 520, 585, 650, 780, 867 };
 static const uint16_t kRate40[10] = { 135, 270, 405, 540, 810, 1080, 1215, 1350, 1620, 1800 };
 static const uint16_t kRate80[10] = { 293, 585, 878, 1170, 1755, 2340, 2633, 2925, 3510, 3900 };
+static const uint16_t kRate160[10] = { 585, 1170, 1755, 2340, 3510, 4680, 5265, 5850, 7020, 7800 };   // O5.2a
 // legacy rates in 100 kbit/s by hardware rate code: CCK 0-3 (4-7 short preamble), OFDM codes 8-15 (mt76 mt76_rates)
 static const uint16_t kCck[4] = { 10, 20, 55, 110 };
 static const uint16_t kOfdm[8] = { 480, 240, 120, 60, 540, 360, 180, 90 };
 
 static uint32_t phyKbps(uint8_t mcs, uint8_t nss, uint8_t bw, bool sgi) {
     if (mcs > 9) mcs = 9;
-    uint32_t r = (bw == 2 ? kRate80 : bw == 1 ? kRate40 : kRate20)[mcs] * 100u * (nss ? nss : 1);
+    uint32_t r = (bw >= 3 ? kRate160 : bw == 2 ? kRate80 : bw == 1 ? kRate40 : kRate20)[mcs] * 100u * (nss ? nss : 1);
     return sgi ? r * 10 / 9 : r;
 }
 
 // Rate of the last TX status (TXS0 rate: mode 9:6, nss 13:10, index 5:0; BW 31:29), else the negotiated maximum
 void WTLWireless::rateInfo(mtk_rate_info *out) const {
     uint8_t bw = htActive ? chBw : 0;
-    bool sgi = htActive && (bw == 2 ? (apVhtCap & 0x20) : bw == 1 ? (apHtCap & 0x40) : (apHtCap & 0x20));
+    const uint8_t txBwMax = bw >= 3 ? 3 : 2;      // O5.2a: the TX status BW field reaches 3 (160 MHz) only on a 160 MHz link
+    bool sgi = htActive && (bw == 3 ? (apVhtCap & 0x40) : bw == 2 ? (apVhtCap & 0x20) : bw == 1 ? (apHtCap & 0x40) : (apHtCap & 0x20));
     uint8_t maxMcs = 0;
-    if (vhtActive) {
+    uint16_t heMap = heActive ? mtk_he_map_and(apHeInfo.rx80, mtk_he_own_map(2)) : MTK_HE_MAP_NONE;
+    if (heActive && mtk_he_max_mcs(heMap) != 0xff) {
+        maxMcs = mtk_he_max_mcs(heMap);           // Z1b: the AP's HE RX map against ours (0-7, 0-9 or 0-11)
+    } else if (vhtActive) {
         uint8_t m = apVhtRx & 3;                  // the AP's 1-stream RX map: 0 = MCS 0-7, 1 = 0-8, 2 = 0-9
         maxMcs = m == 2 ? 9 : m == 1 ? 8 : 7;
         if (bw == 0 && maxMcs == 9) maxMcs = 8;   // VHT20 MCS 9 is not valid for one or two streams
@@ -1088,9 +1141,37 @@ void WTLWireless::rateInfo(mtk_rate_info *out) const {
     out->max_mcs = maxMcs;
     out->max_kbps = htActive ? phyKbps(maxMcs, nss, bw, sgi) : 54000;
     uint32_t r = txsLast[0] & 0x3fff, mode = (r >> 6) & 0xf, idx = r & 0x3f;
+    if (heActive) {                               // Z1b: HE link; the GI is not in the TX status, report 0.8 us
+        out->he_active = 1;
+        out->he_gi = 0;
+        out->max_kbps = mtk_he_kbps(maxMcs, nss, bw, 0);
+        uint8_t hm = 0, hn = 0;
+        if (txsRecords && mtk_he_txs_rate(txsLast[0], &hm, &hn)) {
+            uint8_t txBw = (uint8_t)((txsLast[0] >> 29) & 7);
+            if (txBw > txBwMax) txBw = txBwMax;
+            out->from_txs = 1;
+            out->phy = MTK_PHY_HE;
+            out->mcs = hm;
+            out->nss = hn > 2 ? 2 : hn;
+            out->bw_mhz = (uint16_t)(20u << txBw);
+            out->short_gi = 0;
+            out->tx_kbps = mtk_he_kbps(hm, out->nss, txBw, 0);
+            return;
+        }
+        if (!(txsRecords && mode <= 4)) {         // no TX status yet: the negotiated HE maximum
+            out->from_txs = 0;
+            out->phy = MTK_PHY_HE;
+            out->mcs = maxMcs;
+            out->nss = nss;
+            out->bw_mhz = (uint16_t)(20u << bw);
+            out->short_gi = 0;
+            out->tx_kbps = out->max_kbps;
+            return;
+        }                                         // a legacy / HT / VHT frame on the HE link: the paths below
+    }
     if (txsRecords && mode <= 4) {
         uint8_t txBw = (uint8_t)((txsLast[0] >> 29) & 7);
-        if (txBw > 2) txBw = 2;
+        if (txBw > txBwMax) txBw = txBwMax;
         out->from_txs = 1;
         out->bw_mhz = (uint16_t)(20u << txBw);
         out->short_gi = mode >= 2 && sgi;         // TXS carries no GI; the firmware uses short GI when both allow it

@@ -56,7 +56,7 @@ struct mtk_link_info {
     uint32_t enabled;           // front end enabled (set_enabled)
     uint8_t bssid[6];
     uint8_t channel;            // primary channel
-    uint8_t bw;                 // 0 = 20, 1 = 40, 2 = 80 MHz
+    uint8_t bw;                 // 0 = 20, 1 = 40, 2 = 80, 3 = 160 MHz (160 only with boot-arg mtk160=1)
     uint8_t center;             // center channel
     uint8_t nss;                // spatial streams in use
     uint8_t ht, vht;            // HT / VHT association
@@ -189,16 +189,17 @@ enum { MTK_PHY_LEGACY = 0, MTK_PHY_HT = 1, MTK_PHY_VHT = 2, MTK_PHY_HE = 3 };
 struct mtk_rate_info {
     uint32_t size;              // sizeof(struct mtk_rate_info) the caller was built with; the core fills no more
     uint8_t phy;                // MTK_PHY_*
-    uint8_t mcs;                // per-stream MCS (HT 0-7, VHT 0-9); 0 for legacy
+    uint8_t mcs;                // per-stream MCS (HT 0-7, VHT 0-9, HE 0-11); 0 for legacy
     uint8_t nss;                // spatial streams
     uint8_t short_gi;           // 1 = 400 ns guard interval
-    uint16_t bw_mhz;            // 20 / 40 / 80
+    uint16_t bw_mhz;            // 20 / 40 / 80 / 160 (160 only with mtk160=1)
     uint16_t from_txs;          // 1 = from a TX status record, 0 = the negotiated maximum
     uint32_t tx_kbps;           // the rate above in kbit/s
     uint32_t max_kbps;          // the best rate the association allows
     uint8_t max_mcs;            // highest per-stream MCS both sides support
     uint8_t ap_short_gi;        // the AP accepts a 400 ns guard interval at the association width
-    uint8_t _pad[2];
+    uint8_t he_active;          // Z1b: the association is HE (mtkhe); were padding before, so an older core leaves 0
+    uint8_t he_gi;              // Z1b: HE guard interval 0 = 0.8, 1 = 1.6, 2 = 3.2 us (the TX status has none: 0)
 };
 
 struct mtk_core_ops_v5 {
@@ -232,7 +233,8 @@ struct mtk_chan {
 };
 
 // The chip, and what this driver version does with it. hw_* is the silicon; the plain fields are what a front end
-// may advertise today (6 GHz needs WPA3-SAE, joins are capped at 80 MHz, HE and EHT are not negotiated yet).
+// may advertise today (6 GHz needs WPA3-SAE, joins are capped at 80 MHz, EHT is not negotiated yet). he is 1 only with
+// boot-arg mtkhe=1 on an MT7925 whose firmware reports HE (Z1b): the front end may then announce 11ax.
 struct mtk_chip_info {
     uint32_t size;              // sizeof(struct mtk_chip_info) the caller was built with; the core fills no more
     uint16_t chip_id;           // 0x7925

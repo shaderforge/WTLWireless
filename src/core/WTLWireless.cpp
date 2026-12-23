@@ -145,6 +145,16 @@ bool WTLWireless::start(IOService *provider) {
     uint32_t rxDropArg = 0;                     // AWDL phase 0 instrumentation, off unless the boot-arg says 1
     PE_parse_boot_argn("mtkrxdrop", &rxDropArg, sizeof(rxDropArg));
     rxDropOn = rxDropArg == 1;
+    // Z1b: 802.11ax joins (MtkHe.h), off unless the boot-arg says 1 or 2; mtkhe24=1 adds 2.4 GHz
+    uint32_t heBootArg = 0;
+    if (PE_parse_boot_argn("mtkhe", &heBootArg, sizeof(heBootArg)) && (heBootArg == MTK_HE_ON || heBootArg == MTK_HE_INFRA_ONLY))
+        heArg = heBootArg;
+    uint32_t he24Arg = 0;
+    if (heArg && PE_parse_boot_argn("mtkhe24", &he24Arg, sizeof(he24Arg))) he24 = he24Arg == 1;
+    // M7 O5.2a: 160 MHz on 5 GHz for HE joins (MtkHe160.h), off unless the boot-arg says 1 (needs mtkhe=1 or 2 to matter)
+    uint32_t a160 = 0;
+    if (PE_parse_boot_argn("mtk160", &a160, sizeof(a160)) && a160 == 1) he160Arg = 1;
+    if (he160Arg) setProperty("MtkHe160", heArg ? "on (mtk160=1), no join yet" : "on (mtk160=1) but mtkhe is off: no HE, no 160 MHz");
     // 0.10.0: which front end owns the data path. MtkFrontEnd "native" waits for WTLWirelessNative.kext (falls back to the
     // Ethernet front end if it declines or stays away); boot-arg mtkfe=native|ethernet overrides the plist
     if (OSString *feStr = OSDynamicCast(OSString, getProperty("MtkFrontEnd"))) feNativeWanted = feStr->isEqualTo("native");

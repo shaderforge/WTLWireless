@@ -11,6 +11,7 @@
 #include "MtkAbiCompat.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/network/IONetworkMedium.h>
+#include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 
@@ -171,7 +172,38 @@ bool WTLWirelessNative::makeFaultReporter(IOService *owner) {
 
 // ---- start / stop --------------------------------------------------------------------------------------------------------
 
+namespace {
+uint64_t uptimeMs() {
+    uint64_t abs = 0, ns = 0;
+    clock_get_uptime(&abs);
+    absolutetime_to_nanoseconds(abs, &ns);
+    return ns / 1000000ull;
+}
+} // namespace
+
+// Z1b2: one line for the 11ax question. caps = GET CARD_CAPABILITIES answered (he = how many carried bit 143, times = uptime in ms
+// (as the core's MtkHeFwReadMs); start = when this kext started, ra = caller's return address minus IO80211Family's
+// sendToBpfTap); wclready = 0x37 + 0x31 posted
+// (WCLConfigManager loads its copy of the capabilities only on that "firmware loaded" notification); phymode = GET 0x0e that
+// reached the driver (WCL answers it itself, so normally 0).
+void WTLWirelessNative::heDiagPublish() {
+    if (!chipInfo.he) return;                       // only with 11ax announced (mtkhe=1): without it the registry stays as it was
+    char s[200];
+    snprintf(s, sizeof(s), "start %llu; caps n %u he %u first %llu last %llu ra %+lld; wclready n %u first %llu last %llu; phymode %u; bit143 %s",
+             startMs, capsCalls, capsHe, capsFirstMs, capsLastMs, (long long)capsCaller, wclReadyPosts, wclReadyFirstMs, wclReadyLastMs,
+             phyModeReq, chipInfo.he ? "announced" : "off");
+    setProperty("MtkNativeHeDiag", s);
+}
+
+void WTLWirelessNative::noteWclReadyPosted() {
+    uint64_t t = uptimeMs();                        // absolute uptime, as MtkHeFwReadMs
+    if (!wclReadyPosts++) wclReadyFirstMs = t;
+    wclReadyLastMs = t;
+    heDiagPublish();
+}
+
 bool WTLWirelessNative::start(IOService *provider) {
+    startMs = uptimeMs();
     nativeCallInit();
     nativeTrace(this, "ctl:start");
     // v6 (0.13.0) adds chip facts and channels with a band, v5 (0.12.1) the rate details and the country code, v4 (0.11.0)
@@ -233,6 +265,7 @@ bool WTLWirelessNative::start(IOService *provider) {
         snprintf(s, sizeof(s), "%s, bands %u, %u streams, width %u, core ops v%u", chipInfo.name, chipInfo.bands, chipInfo.nss,
                  chipInfo.max_bw, opsVer);
         setProperty("MtkNativeChip", s);
+        if (chipInfo.he) setProperty("MtkNativeHeCap", true);   // Z1b: capability bit 143 (11ax) is announced
         setProperty("MtkNativeCoreOps", (uint64_t)opsVer, 32);
     }
     if (ops->v2.v1.get_mac(core, mac) != 0) {
@@ -409,6 +442,8 @@ IOReturn WTLWirelessNative::newUserClient(task_t task, void *securityID, UInt32 
 int WTLWirelessNative::isCommandProhibited(int cmd) {
     nativeCall(this, 'I', (uint32_t)cmd);
     if (commandAllowed(cmd)) return 0;
+    if (cmd == 0x1cd && chipInfo.he) return 0;              // WCL_ULOFDMA_STATE, sent by WCL11axManager once 11ax is announced
+    if (cmd == 0x0e) { phyModeReq++; heDiagPublish(); }      // PHY_MODE reaching the driver (refused as before)
     if ((++rejected & 63) == 1) setProperty("MtkNativeRejected", (uint64_t)rejected, 32);
     return kProhibited;
 }
@@ -463,6 +498,15 @@ IOReturn WTLWirelessNative::getCARD_CAPABILITIES(IO80211SkywalkInterface *, appl
     d[0x0a] = 0x04;
     d[0x0c] = 0x01;
     d[0x0d] = 0x02;
+    // bit 143 = 11ax (byte 0x15 bit 7). WCL reads capabilities once per firmware load, so the core decides at start.
+    if (chipInfo.he) d[0x15] |= 0x80;
+    {
+        uint64_t t = uptimeMs();
+        if (!capsCalls++) capsFirstMs = t;
+        capsLastMs = t;
+        if (d[0x15] & 0x80) capsHe++;
+        heDiagPublish();
+    }
     if (!capsTraced) {
         capsTraced = true;
         nativeTrace(this, "ioctl:CARD_CAPABILITIES answered");

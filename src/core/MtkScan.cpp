@@ -87,6 +87,7 @@ inline bool isBeaconAt(const uint8_t *p, uint32_t len, uint32_t o) {
 int WTLWireless::uniCmd(uint8_t cid, const void *payload, uint32_t plen, bool query, uint8_t *ev, uint32_t evMax, uint32_t *evLen) {
     static uint8_t msg[2048];
     if (evLen) *evLen = 0;
+    uniCmdLastStatus = 0;
     if (inDispatch) { uniCmdInDispatch++; return -13; }
     if (fwDead) { uniCmdFails++; return -14; }
     if (MCU_UNI_TXD_LEN + plen > sizeof(msg)) return -10;
@@ -127,6 +128,7 @@ int WTLWireless::uniCmd(uint8_t cid, const void *payload, uint32_t plen, bool qu
             if (p[44] != cid) uniCmdStatusOdd++;
             else {
                 uniCmdStatusSeen++;
+                uniCmdLastStatus = st;
                 if (st) {
                     uniCmdRefusedCid = cid;
                     uniCmdRefusedStatus = st;
@@ -379,7 +381,10 @@ void WTLWireless::bssNote(const uint8_t *frame, uint32_t len, const char *ssid, 
     bssParseSec(b);
     b.flags &= (uint8_t)~(MTK_BSS_JOINABLE | MTK_BSS_CURRENT);
     if (bssJoinable(b, false) || bssJoinable(b, true)) b.flags |= MTK_BSS_JOINABLE;
-    if (joinState && !memcmp(b.bssid, tgtBssid, 6)) b.flags |= MTK_BSS_CURRENT;
+    if (joinState && !memcmp(b.bssid, tgtBssid, 6)) {
+        b.flags |= MTK_BSS_CURRENT;
+        if (he160Arg) he160NoteBeacon(b);       // M7 O5.2a: channel switch / width change of our AP (flag only, the tick acts)
+    }
 }
 
 // Security of a cached BSS from its RSN element (48), WPA vendor element (dd 00 50 f2 01) or Privacy bit
@@ -526,9 +531,21 @@ int WTLWireless::hwInit(bool keepMac) {
             uint16_t tag = le16(q), tl = le16(q + 2);
             if (tl < 4 || q + tl > end) break;
             if (tag == 7 && tl >= 10 && !keepMac) { memcpy(mac, q + 4, 6); gotMac = true; }   // MT_NIC_CAP_MAC_ADDR
+            if (tag == MTK_HE_NIC_CAP_PHY && tl >= 4 + MTK_HE_NIC_CAP_PHY_HE + 1) {           // MT_NIC_CAP_PHY (Z1b: its "he")
+                fwHe = q[4 + MTK_HE_NIC_CAP_PHY_HE];
+                fwPhyCapLen = (uint8_t)(tl - 4 < sizeof(fwPhyCap) ? tl - 4 : sizeof(fwPhyCap));
+                memcpy(fwPhyCap, q + 4, fwPhyCapLen);
+            }
             q += tl;
         }
         setNum("MtkW4NicCapElements", n);
+    }
+    if (heArg) {
+        uint64_t abs = 0, ns = 0;                // Z1b2: when the firmware's HE answer was read (uptime ms), next to MtkNativeHeDiag
+        clock_get_uptime(&abs);
+        absolutetime_to_nanoseconds(abs, &ns);
+        setNum("MtkHeFwReadMs", ns / 1000000ull, 64);
+        heModePublish();
     }
     if (keepMac) {
         // a reload keeps the address macOS may have set (I-058): the firmware gets it again in DEV_INFO below

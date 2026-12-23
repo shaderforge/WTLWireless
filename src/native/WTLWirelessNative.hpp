@@ -63,6 +63,7 @@ public:
     void *coreHandle() const { return core; }
     IOWorkLoop *coreLoop() const { return provLoop; }
     const uint8_t *stationAddress() const { return mac; }
+    void noteWclReadyPosted();                 // Z1b2: the interface posted 0x37 + 0x31 (WCL "firmware loaded")
 
 private:
     static IOReturn gatedSetCountry(OSObject *owner, void *rc, void *, void *, void *);
@@ -96,4 +97,9 @@ private:
     uint8_t apCountry[3] = {0, 0, 0};       // Country element of the associated AP (802.11d), reported until macOS sets one
     uint32_t rejected = 0;
     bool capsTraced = false;
+    // Z1b2 diagnostics (MtkNativeHeDiag): who asks for the card capabilities, when, and what bit 143 said
+    uint32_t capsCalls = 0, capsHe = 0, phyModeReq = 0, wclReadyPosts = 0;
+    uint64_t startMs = 0, capsFirstMs = 0, capsLastMs = 0, wclReadyFirstMs = 0, wclReadyLastMs = 0;
+    int64_t capsCaller = 0;                    // return address of the last caller, relative to IO80211's sendToBpfTap
+    void heDiagPublish();
 };

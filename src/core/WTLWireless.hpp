@@ -32,6 +32,8 @@
 #include "MtkCoreApi.h"
 #include "MtkSupp.h"
 #include "MtkSuper.h"
+#include "MtkHe.h"
+#include "MtkHe160.h"
 
 // One WFDMA ring (mt76_queue): descriptors plus one fixed buffer per slot
 struct MtkRing {
@@ -212,7 +214,17 @@ private:
     void countryService();
     int roc(bool acquire);
     void hwPrep();
-    uint8_t *assocIes(uint8_t *p, bool ht);
+    uint8_t *assocIes(uint8_t *p, bool ht, bool he = false, bool w160 = false);
+    bool heJoinAllowed() const;
+    void heModePublish();
+    bool heAfterRecords(int bssRc, uint32_t bssSt, int staRc, uint32_t staSt);
+    // M7 O5.2a (MtkHe160.h, boot-arg mtk160): 160 MHz on 5 GHz
+    void he160Decide();
+    void he160Publish(const char *state);
+    void he160Fallback(int why, const char *detail);
+    void he160Service();
+    void he160NoteBeacon(const MtkBss &b);
+    void he160LinkEnded();
 
 public:
     // the user client (MtkUserClient.cpp) runs these on the gate through runAction
@@ -340,6 +352,8 @@ private:
     uint32_t uniCmdInDispatch = 0, uniCmdTimeouts = 0, uniCmdFails = 0;
     // firmware status of DEV_INFO, BSS_INFO and STA_REC answers: counted and published, the result is not acted on yet
     uint32_t uniCmdStatusSeen = 0, uniCmdStatusOdd = 0, uniCmdRefused = 0, uniCmdRefusedStatus = 0;
+    uint32_t uniCmdLastStatus = 0;             // Z1b: firmware status of the last matched BSS_INFO / STA_REC / DEV_INFO answer
+    uint32_t bssLastStatus = 0;                // Z1b: uniCmdLastStatus of the last bssInfo (edca runs after it)
     uint8_t uniCmdRefusedCid = 0;
     volatile uint32_t irqStatusOr = 0;
     uint32_t evCount[256] = {};
@@ -463,6 +477,25 @@ private:
     uint32_t apVhtCap = 0;
     uint16_t apVhtRx = 0xffff, apVhtTx = 0xffff;
     uint8_t chBw = 0, chCenter = 0, apNss = 1;  // bw: 0 = 20, 1 = 40, 2 = 80 MHz (CMD_CBW_*)
+    // Z1b HE (MtkHe.h), all behind boot-arg mtkhe (0 = off: none of this is touched and the join is what it was)
+    uint32_t heArg = MTK_HE_OFF;               // mtkhe: 0 off, 1 HE + 11ax capability bit, 2 HE joins only
+    bool he24 = false;                         // mtkhe24=1: HE on 2.4 GHz too (5 GHz only by default)
+    uint8_t fwHe = MTK_HE_FW_UNKNOWN;          // MT_NIC_CAP_PHY byte 11 from the firmware, 0xff not reported
+    uint8_t fwPhyCap[13] = {}, fwPhyCapLen = 0;
+    bool heBlocked = false;                    // the firmware refused an HE record: no HE joins until the next start
+    bool apHe = false, heActive = false, joinHePass = false;
+    mtk_he_ap apHeInfo = {};
+    // M7 O5.2a 160 MHz (MtkHe160.h), all behind boot-arg mtk160 (0 = off: none of this is reached)
+    uint32_t he160Arg = 0;                     // mtk160: 1 = offer 160 MHz to an HE AP that operates at 160 MHz
+    uint8_t ap160W = 0, ap160C80 = 0, ap160C160 = 0;   // the target's operating width (MTK_OPW_*) and centers
+    int he160Why = MTK_160_OFF;                // mtk_he160_decide for the target
+    bool join160Pass = false, he160Active = false;
+    uint32_t he160UpAt = 0;                    // ticks of joinUp of the 160 MHz link
+    volatile uint8_t he160BcnEvent = 0;        // set on the RX path: 1 CSA, 2 the beacon left 160 MHz / changed primary
+    uint8_t he160CsaCh = 0, he160CsaCount = 0;
+    mtk_he160_fb he160Fb = {};
+    uint32_t he160Joins = 0, he160JoinOk = 0, he160AssocFallback = 0, he160CsaSeen = 0;
+    uint32_t heJoinOk = 0, heJoinFallback = 0, heMcuErr = 0, heMcuLast = 0;
     uint32_t addbaDeclined = 0, rxAmsdu = 0;
 
     // 0.6.1 TX diagnostics: sampled TX status (rate, power, tries) and TX-free attempt counts
