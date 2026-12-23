@@ -183,6 +183,7 @@ The MT7925 has two things `bluetoothd` on macOS Tahoe does not expect (an LE con
 - The Bluetooth recovery path for a half-loaded chip (subsystem reset after a warm reboot that left the firmware running) is implemented from the Linux driver. It has not triggered on the Legion; on the ASUS B860 board in [#4](https://github.com/watchthelight-labs/WTLWireless/issues/4) it ran once on MtkBt 0.2.4 (`MtkBtWarmPath` = `no WMT event, subsys reset`, 2 tries) and the controller came up `ready`.
 - One Bluetooth firmware build and one Wi-Fi firmware pair, the ones embedded here.
 - Tested by me on one laptop and one card revision; the other machines named in this README are user reports.
+- 26.7.4 (25G422) is not covered by the Wi-Fi menu part yet. A tester who added the build by hand gets a scan, but iPhone hotspots and networks with Private Wi-Fi Address off do not join there ([#14](https://github.com/watchthelight-labs/WTLWireless/issues/14)).
 
 ## Installation
 
