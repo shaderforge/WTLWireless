@@ -356,7 +356,7 @@ void WTLWirelessNativeIf::followAddress() {
     followWait = 0;
     int rc = -2;
     if (coreLoop->runAction(gatedSetMac, this, m, &rc) != kIOReturnSuccess) rc = -2;
-    nativeTrace(ctl, "if:follow lladdr %02x:%02x:%02x:%02x:%02x:%02x -> %d", m[0], m[1], m[2], m[3], m[4], m[5], rc);
+    nativeTrace(ctl, "if:follow lladdr %s -> %d", nativeMac(m).s, rc);
     if (rc == 0) { memcpy(followedMac, m, 6); memcpy(curMac, m, 6); macFollows++; followTries = 0; }
     else { macFollowFails++; followTries++; }
     char s[80];

@@ -8,6 +8,7 @@
 #pragma once
 #include <IOKit/IORegistryEntry.h>
 #include <stdint.h>
+#include "MtkPriv.h"
 
 void nativeTrace(IORegistryEntry *e, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 // kinds: 'I' controller isCommandProhibited(cmd), 'C' controller handler (request id), 'S' interface stub (slot),
@@ -16,3 +17,5 @@ void nativeTrace(IORegistryEntry *e, const char *fmt, ...) __attribute__((format
 void nativeCall(IORegistryEntry *e, char kind, uint32_t id);
 void nativeCallInit();
 void nativeCallFree();
+bool nativeDbgMac();
+inline mtk_macstr nativeMac(const uint8_t *m) { return mtk_macs(m, nativeDbgMac() ? 1 : 0); }

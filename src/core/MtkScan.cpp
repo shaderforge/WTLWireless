@@ -159,6 +159,12 @@ void WTLWireless::noteEvent(const uint8_t *p, uint32_t len) {
     }
     if (evDumps < 4 && p[36] != 0x01) {       // 0x01 = command results, already counted
         char key[24], hex[3 * 64 + 1];
+        if (!dbgMac) {
+            snprintf(hex, sizeof(hex), "redacted (mtkdbgmac=1 shows it) len %u type %02x", (unsigned)len, p[36]);
+            snprintf(key, sizeof(key), "MtkEvDump%u", evDumps++);
+            setProperty(key, hex);
+            return;
+        }
         uint32_t n = len < 64 ? len : 64, k = 0;
         for (uint32_t i = 0; i < n; i++) k += snprintf(hex + k, sizeof(hex) - k, "%02x", p[i]);
         snprintf(key, sizeof(key), "MtkEvDump%u", evDumps++);
@@ -459,10 +465,8 @@ void WTLWireless::publishScan() {
     list[0] = 0;
     for (int i = 0; i < nBss && n + 64 < sizeof(list); i++) {
         const MtkBss &b = bss[i];
-        char ssid[33];
-        memcpy(ssid, b.ssid, 33);
-        for (int k = 0; ssid[k]; k++)
-            if (ssid[k] < 0x20 || ssid[k] > 0x7e || ssid[k] == ';' || ssid[k] == '/') ssid[k] = '?';
+        char ssid[34];
+        mtk_priv_ssid(ssid, sizeof(ssid), b.ssid, b.ssidLen, dbgMac);
         n += snprintf(list + n, sizeof(list) - n, "%s%s/%u/%d/%s%s", i ? "; " : "", b.ssidLen ? ssid : "(hidden)", b.ch,
                       b.rssi, secName[b.sec & 3], (b.flags & MTK_BSS_JOINABLE) ? "" : "!");
     }
@@ -533,9 +537,7 @@ int WTLWireless::hwInit(bool keepMac) {
     if (keepMac) {
         // a reload keeps the address macOS may have set (I-058): the firmware gets it again in DEV_INFO below
     } else if (gotMac) {
-        char s[18];
-        snprintf(s, sizeof(s), "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-        setProperty("MtkMacAddr", s);
+        setProperty("MtkMacAddr", macStr(mac).s);
     } else {
         static const uint8_t fallback[6] = {0x02, 0x00, 0x79, 0x25, 0x00, 0x01};   // locally administered
         memcpy(mac, fallback, 6);

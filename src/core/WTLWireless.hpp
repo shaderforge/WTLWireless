@@ -29,6 +29,7 @@
 #include "MtkDma.hpp"
 #include "MtkChip.h"
 #include "MtkRxDrop.h"
+#include "MtkPriv.h"
 #include "MtkCoreApi.h"
 #include "MtkSupp.h"
 #include "MtkSuper.h"
@@ -491,6 +492,8 @@ private:
     uint32_t txInflightMax = 32;               // txCapNoBa, or txCapBa while a TX block-ack session is up
     uint32_t txCapBa = 128, txCapNoBa = 32;    // 0.11.3: settable live (kMtkUcTune); 0.11.2's 512 / 64 was slower
     uint32_t txsDelaySum = 0, txsLastSeq = 0, txsSeqSpan = 0;
+    bool dbgMac = false;                       // boot-arg mtkdbgmac=1: full MAC addresses / SSIDs in properties (MtkPriv.h)
+    mtk_macstr macStr(const uint8_t *m) const { return mtk_macs(m, dbgMac ? 1 : 0); }
 };
 
 #endif

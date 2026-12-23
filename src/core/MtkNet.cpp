@@ -1043,9 +1043,7 @@ int WTLWireless::coreSetMac(const uint8_t m[6]) {
         setNum("MtkMacChangeRefused", (uint32_t)rc);
         return -2;
     }
-    char s[18];
-    snprintf(s, sizeof(s), "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    setProperty("MtkMacAddr", s);
+    setProperty("MtkMacAddr", macStr(mac).s);
     setNum("MtkMacChanges", ++macChanges);
     cmKick = true;
     return 0;

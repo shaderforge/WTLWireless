@@ -32,16 +32,6 @@ constexpr uint32_t CM_PERIOD_TICKS = 100, CM_IDLE_RESCAN_TICKS = 15000, CM_WANT_
                    CM_BOOT_GRACE_TICKS = 20000, CM_ONFALLBACK_RESCAN_TICKS = 30000, CM_BACKOFF_MAX_TICKS = 60000;
 constexpr uint16_t REASON_LEAVING = 3;
 
-// printable copy of an SSID for properties and log lines
-void safeSsid(const char *in, uint8_t len, char out[33]) {
-    int n = len > 32 ? 32 : len;
-    for (int i = 0; i < n; i++) {
-        char c = in[i];
-        out[i] = (c >= 0x20 && c <= 0x7e && c != ';' && c != '/') ? c : '?';
-    }
-    out[n] = 0;
-}
-
 inline uint16_t le16(const uint8_t *p) { return (uint16_t)(p[1] << 8 | p[0]); }
 inline void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 inline void put32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
@@ -515,8 +505,8 @@ bool WTLWireless::joinStart(int idx) {
     joinState = 1;
     joinDeadline = ticks + JOIN_ROC_TICKS;
     joins++;
-    char shown[33];
-    safeSsid(tgtSsid, tgtSsidLen, shown);
+    char shown[34];
+    mtk_priv_ssid(shown, sizeof(shown), tgtSsid, tgtSsidLen, dbgMac);
     setProperty("MtkTargetSsid", shown);
     char t[96];
     snprintf(t, sizeof(t), "W5 joining %s (ch %u, %s, rssi %d)", shown, tgtCh, tgtRsn ? "wpa2" : "open", tgtRssi);
@@ -624,8 +614,8 @@ void WTLWireless::joinUp() {
     rejoinPending = false;
     cmResult(MTK_JOIN_OK);
     reportLink();
-    char shown[33], s[96];
-    safeSsid(tgtSsid, tgtSsidLen, shown);
+    char shown[34], s[96];
+    mtk_priv_ssid(shown, sizeof(shown), tgtSsid, tgtSsidLen, dbgMac);
     snprintf(s, sizeof(s), "W5 pass: associated to %s (ch %u, aid %u, %s)", shown, tgtCh, aid, tgtRsn ? "wpa2, keys installed" : "open");
     step(s);
 }
