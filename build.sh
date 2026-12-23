@@ -24,7 +24,9 @@ grep -q "MTK_NATIVE_VERSION \"$V\"" src/native/WTLWirelessNative.cpp || { echo "
 grep -q "\"MtkBtVersion\", \"$V\"" src/bt/WTLWirelessBt.cpp || { echo "FAIL: MtkBtVersion is not $V"; exit 1; }
 NEED=$($PB -c 'Print :OSBundleLibraries:org.watchthelight.WTLWireless' src/native/Info.plist)
 [ "$NEED" = "$V" ] || { echo "FAIL: the native part asks for core $NEED, this is $V"; exit 1; }
-ABI=${ABI:-$(sw_vers -buildVersion)}
+# Prefer kern.osversion over sw_vers -buildVersion: the OS cryptex can report
+# an earlier build than the active BootKernelExtensions.kc (e.g. 25G332 vs 25G342).
+ABI=${ABI:-$(sysctl -n kern.osversion 2>/dev/null || sw_vers -buildVersion)}
 if [ ! -d "abi/$ABI" ]; then
   echo "FAIL: no ABI headers in abi/$ABI. Shipped: $(ls abi | tr '\n' ' ')"
   echo "  Build against one of them (ABI=<build> ./build.sh): the native part then loads only where its allow-list matches"

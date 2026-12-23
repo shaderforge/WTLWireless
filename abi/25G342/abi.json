@@ -1,0 +1,24 @@
+{
+  "build": "25G342",
+  "product": "26.7.3",
+  "xnu": "xnu-12377.161.15.701.48~2",
+  "kernel_version": "Darwin Kernel Version 25.6.0: Mon Oct 12 00:33:09 PDT 2026; root:xnu-12377.161.15.701.48~2/RELEASE_X86_64",
+  "kc_sha256": "9bb053cf695957c13ce4b5497490b1f24ab69fea1cdeed57138580a8235ba840",
+  "sizes": {
+    "IO80211Controller": 296,
+    "IO80211WorkQueue": 80,
+    "IO80211CommandGate": 24,
+    "IOSkywalkInterface": 176,
+    "IOSkywalkNetworkInterface": 224,
+    "IOSkywalkEthernetInterface": 288,
+    "IO80211SkywalkInterface": 296,
+    "IO80211InfraInterface": 304,
+    "IO80211InfraProtocol": 304,
+    "IOSkywalkPacketBufferPool": 192,
+    "IOSkywalkPacketQueue": 216,
+    "IOSkywalkTxSubmissionQueue": 360,
+    "IOSkywalkRxSubmissionQueue": 336,
+    "IOSkywalkTxCompletionQueue": 312,
+    "IOSkywalkRxCompletionQueue": 312
+  }
+}
