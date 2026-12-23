@@ -654,7 +654,7 @@ void WTLWireless::tick() {
     if (ticks % 10 == 0) rxBaTimeouts();
     if (amsduHead && ticks - amsduAt >= 10) amsduRelease();           // the last subframe never came
     if (ticks % 1000 == 0) bssAge();
-    if (countryPending && ticks % 100 == 0) countryService();
+    if (regCs.pending && ticks % 100 == 0) countryService();
     txInflightMax = txBaState == 2 ? txCapBa : txCapNoBa;
     if (linkUp && portOpen && htActive && txBaOn && txPackets > 200 && (txBaState == 0 || (txBaState == 1 && txBaRequests < 4)) &&
         (int32_t)(ticks - txBaNextTick) >= 0)
@@ -1157,27 +1157,34 @@ int WTLWireless::opGetRateInfo(void *core, mtk_rate_info *out) {
     return 0;
 }
 
+void WTLWireless::countryDiag() {
+    char t[96];
+    snprintf(t, sizeof(t), "want %c%c cur %c%c (%s) sets %u applied %u deferred %u settled %u",
+             regCs.want[0], regCs.want[1], regCs.cur[0], regCs.cur[1],
+             regDb && mtk_reg_find(regCs.cur) >= 0 ? "regdb" : "legacy",
+             regCs.sets, regCs.applied, regCs.deferred, regCs.settled);
+    setProperty("MtkCountryDiag", t);
+}
+
 int WTLWireless::opSetCountry(void *core, const char alpha2[2]) {
     WTLWireless *self = static_cast<WTLWireless *>(core);
-    if (!alpha2) return -1;
-    char cc[3] = { alpha2[0], alpha2[1], 0 };
-    if ((cc[0] == 'X' && cc[1] == 'Z') || (cc[0] == '0' && cc[1] == '0')) { cc[0] = '0'; cc[1] = '0'; }
-    else if (cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z') return -1;
-    if (!memcmp(cc, self->countryWanted, 2)) return 0;
-    memcpy(self->countryWanted, cc, 3);
-    self->countryPending = true;
+    int rc = mtk_reg_cs_set(&self->regCs, alpha2);
+    if (rc < 0) return -1;
+    self->countryDiag();
     return 0;
 }
 
 // A new country goes to the firmware between scans and outside a join (domainStage sends three commands)
 void WTLWireless::countryService() {
-    if (!countryPending || fwDead) return;
-    if (joinState && !(linkUp && portOpen)) return;
-    if (scanStartedAt && !scanDone) return;
-    countryPending = false;
-    if (!memcmp(country, countryWanted, 2)) return;
-    memcpy(country, countryWanted, 3);
+    if (!regCs.pending || fwDead) return;
+    bool busy = (joinState && !(linkUp && portOpen)) || (scanStartedAt && !scanDone);
+    if (!mtk_reg_cs_service(&regCs, fwDead ? 1 : 0, busy ? 1 : 0, 0, 0)) {
+        countryDiag();
+        return;
+    }
+    country[0] = regCs.cur[0]; country[1] = regCs.cur[1]; country[2] = 0;
     int rc = domainStage();
+    countryDiag();
     char t[64];
     snprintf(t, sizeof(t), "country %s applied (rc %d)", country, rc);
     step(t);

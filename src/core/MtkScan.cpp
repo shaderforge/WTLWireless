@@ -40,18 +40,6 @@ inline uint16_t le16(const uint8_t *p) { return (uint16_t)(p[1] << 8 | p[0]); }
 inline void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 inline void put32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
 
-const uint8_t kCh2[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
-const uint8_t kCh5[] = { 36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
-                         149, 153, 157, 161, 165 };
-inline bool isDfs(uint8_t ch) { return ch >= 52 && ch <= 144; }
-// FCC countries keep the US set. Elsewhere the core adds 12-13 and makes 149-165 passive: listening is legal
-// everywhere, and an AP heard there lets the firmware transmit (mt76 beacon hint), so no table can make it louder.
-const uint8_t kCh2Extra[] = { 12, 13 };
-bool fccCountry(const char *cc) {
-    static const char *const fcc[] = { "US", "CA", "PR", "GU", "VI", "AS", "MP", "UM" };
-    for (const char *f : fcc) if (cc[0] == f[0] && cc[1] == f[1]) return true;
-    return false;
-}
 
 // mt7925_queue_rx_skb (mt7925/mac.c): RXD0 PKT_TYPE bits 31:27, PKT_FLAG bits 19:16, SW_PKT_TYPE bits 31:16.
 // A frame is PKT_TYPE_NORMAL (2), or SW_PKT_TYPE FRAME (0x3801 under mask 0x380F), or RX_EVENT (7) with
@@ -297,7 +285,7 @@ void WTLWireless::bssNoteFrame(const uint8_t *f, uint32_t flen, int8_t rssi) {
 // The primary 20 MHz channels of the domain the firmware scans (kCh2 + kCh5): what the native front end reports as
 // supported channels. Any thread: the arrays are constants.
 uint32_t WTLWireless::coreChannels(uint8_t *list, uint32_t max) {
-    uint8_t ch[sizeof(kCh2) + sizeof(kCh2Extra) + sizeof(kCh5)];
+    uint8_t ch[48];
     uint32_t n2, n = domainChannels(ch, nullptr, &n2);
     if (n > max) n = max;
     memcpy(list, ch, n);
@@ -306,7 +294,7 @@ uint32_t WTLWireless::coreChannels(uint8_t *list, uint32_t max) {
 
 // The same list with band and flags (ops v6). No 6 GHz entries: the core does not scan or join there yet.
 uint32_t WTLWireless::coreChannels2(mtk_chan *list, uint32_t max) {
-    uint8_t ch[sizeof(kCh2) + sizeof(kCh2Extra) + sizeof(kCh5)];
+    uint8_t ch[48];
     uint32_t fl[sizeof(ch)], n2, n = domainChannels(ch, fl, &n2);
     if (n > max) n = max;
     for (uint32_t i = 0; i < n; i++) {
@@ -320,17 +308,7 @@ uint32_t WTLWireless::coreChannels2(mtk_chan *list, uint32_t max) {
 
 // The channels of the current country: 2.4 GHz first (*n2 of them), flags (CHAN_*) per channel when asked
 uint32_t WTLWireless::domainChannels(uint8_t *ch, uint32_t *flags, uint32_t *n2) {
-    bool fcc = fccCountry(country);
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < sizeof(kCh2); i++, n++) { ch[n] = kCh2[i]; if (flags) flags[n] = 0; }
-    if (!fcc)
-        for (uint32_t i = 0; i < sizeof(kCh2Extra); i++, n++) { ch[n] = kCh2Extra[i]; if (flags) flags[n] = CHAN_NO_IR; }
-    *n2 = n;
-    for (uint32_t i = 0; i < sizeof(kCh5); i++, n++) {
-        ch[n] = kCh5[i];
-        if (flags) flags[n] = isDfs(kCh5[i]) ? CHAN_NO_IR | CHAN_RADAR : (!fcc && kCh5[i] >= 149) ? CHAN_NO_IR : 0;
-    }
-    return n;
+    return mtk_reg_channels(country, regDb, ch, flags, n2, nullptr);
 }
 
 // Upsert one BSS by BSSID: the newest beacon's fixed fields and elements, its security, when it was last seen.
@@ -611,8 +589,9 @@ int WTLWireless::domainStage() {
     int rc = uniCmd(UNI_SET_DOMAIN_INFO, dom, (uint32_t)(w - dom), false, nullptr, 0, nullptr);
     setNum("MtkW4Domain", (uint32_t)rc);
     powerStage(true);
-    char t[48];
-    snprintf(t, sizeof(t), "%c%c, %u channels (%u at 2.4 GHz), rc %d", country[0], country[1], n, n2, rc);
+    char t[64];
+    snprintf(t, sizeof(t), "%c%c, %u channels (%u at 2.4 GHz), rc %d, %s", country[0], country[1], n, n2, rc,
+             regDb && mtk_reg_find(country) >= 0 ? "regdb" : "legacy");
     setProperty("MtkCountry", t);
     return rc;
 }

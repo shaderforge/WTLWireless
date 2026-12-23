@@ -37,6 +37,7 @@
 #include "MtkWpa3Pol.h"
 #include "MtkWipe.h"
 #include "MtkWpa3Pol.h"
+#include "MtkReg.h"
 
 // One WFDMA ring (mt76_queue): descriptors plus one fixed buffer per slot
 struct MtkRing {
@@ -236,9 +237,11 @@ private:
     int domainStage();
     uint32_t domainChannels(uint8_t *ch, uint32_t *flags, uint32_t *n2);
     uint32_t coreChannels2(mtk_chan *list, uint32_t max);
-    char country[3] = "US", countryWanted[3] = "US";   // 0.12.1: set_country, applied by the tick when no join runs
-    bool countryPending = false;
+    char country[3] = "US";                    // the country in force (regCs.cur); 0.12.1: set_country, applied by the tick
+    struct mtk_reg_cs regCs = {};
+    bool regDb = true;
     void countryService();
+    void countryDiag();
     int roc(bool acquire);
     void hwPrep();
     uint8_t *assocIes(uint8_t *p, bool ht);
