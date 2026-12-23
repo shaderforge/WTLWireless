@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: ISC
 #   python3 -I tools/kcabi/import_24h32.py <mt7925-macos-wifi checkout, branch sequoia>/abi/native-wifi/24H32 abi/native-wifi/24H32
 # then: genhdr.py gen abi/native-wifi/24H32 abi/24H32 --iface-class WTLWirelessNativeIf --impl src/native/WTLWirelessNativeIf.cpp src/native/WTLWirelessNativeReq.cpp
-# Assemble a kcabi-format dump of 24H32 from thanhnndev/mt7925-macos-wifi abi/native-wifi/24H32 (top level + round*/)
+# Assemble a kcabi-format dump of 24H32 from thanhnndev/mt7925-macos abi/native-wifi/24H32 (top level + round*/)
 import os, re, sys, json, glob, shutil
 src, out = sys.argv[1], sys.argv[2]
 os.makedirs(out, exist_ok=True)
@@ -44,6 +44,6 @@ open(os.path.join(out, 'sizes.txt'), 'w').write('# class\tsize (MetaClass constr
 s = json.load(open(os.path.join(src, 'source.json')))
 json.dump(dict(kc=s['kc'], sha256=s['sha256'], product_version='15.8.1', build='24H32',
                kernel_version='Darwin Kernel Version 24.6.0: Sun Aug 23 20:30:56 PDT 2026; root:xnu-11417.140.69.712.69~1/RELEASE_X86_64',
-               source='thanhnndev/mt7925-macos-wifi abi/native-wifi/24H32 (BSD-3-Clause-Clear)'),
+               source='thanhnndev/mt7925-macos abi/native-wifi/24H32 (BSD-3-Clause-Clear)'),
           open(os.path.join(out, 'source.json'), 'w'), indent=2)
 print('ok', len(sz), 'sizes')

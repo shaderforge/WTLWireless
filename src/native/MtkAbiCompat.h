@@ -3,7 +3,7 @@
 // What differs between the two IO80211 generations this kext is built for. build.sh defines MTK_ABI_SEQUOIA when it builds
 // against abi/24H*/ (macOS 15 Sequoia); without it the code is the Tahoe 26 (25G241 / 25G332) code, unchanged.
 //
-// Sequoia 24H32 (headers generated from the kcabi-format dump assembled from thanhnndev/mt7925-macos-wifi abi/native-wifi/24H32,
+// Sequoia 24H32 (headers generated from the kcabi-format dump assembled from thanhnndev/mt7925-macos abi/native-wifi/24H32,
 // BSD-3-Clause-Clear; payload layouts from its frozen `sequoia` branch, kexts/itlmt7925Native, which carried traffic on 24H32):
 //   * IO80211InfraProtocol has 190 request handlers (slots 467..656) instead of 200 (470..669): slot numbers differ, the
 //     ioctl codes the Family asks isCommandProhibited about are the same (24H32 apple80211RouteInternal table)
