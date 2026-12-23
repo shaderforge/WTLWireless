@@ -131,6 +131,22 @@ bool WTLWireless::txMgmt(const uint8_t *frame, uint32_t len, uint8_t subtype, ui
     return false;
 }
 
+// M7 O5.2c: a robust management frame (deauthentication, SA Query) under the pairwise key: FC Protected and TXD3
+// PROTECT_FRAME, the hardware adds the CCMP header and MIC as for EAPOL after the PTK (txEapol)
+// M7 PMF: qIdx / tid as txMgmt (block ack requests go on AC_BE with TXD TID MT_TX_ADDBA)
+bool WTLWireless::txMgmtProt(uint8_t *frame, uint32_t len, uint8_t subtype, uint8_t qIdx, uint8_t tid) {
+    if (len > 1900 || len < 24) return false;
+    if (!txSlotReady(true)) return false;
+    frame[1] |= 0x40;
+    memcpy(txData.bufs.va + txData.head * txData.bufSize + 128, frame, len);
+    txQueue(len, qIdx, 0, subtype, RATE_IDX_OFDM6, false, true, 24, tid, true);
+    for (int t = 0; t < 2000; t++) {
+        if ((rawRead(txData.regs + 12) & 0xffff) == txData.head) return true;
+        IODelay(100);
+    }
+    return false;
+}
+
 // mt7925_mac_tx_free: release the tokens (slot indexes) listed in a TXRX_NOTIFY packet
 void WTLWireless::txFree(const uint8_t *p, uint32_t len) {
     txFreeEvents++;
@@ -207,6 +223,8 @@ void WTLWireless::rxFrame(const uint8_t *p, uint32_t len) {
             bssNoteFrame(f, flen, rxRssi(p, len, rxd1));              // beacons keep the cache fresh while associated
             return;
         }
+        // M7 O5.2c: with PMF in force, robust management frames are checked first (BIP, protection, SA Query)
+        if (tgtMfp && ptkInstalled && pmfRxMgmt(f, flen, decrypted, secMode, hasPn, pn)) return;
         bool mgmtUsed = false;                                        // for the phase 0 drop counter only
         if (sub == 13 && flen >= 28 && f[24] == 3 && !memcmp(f + 4, mac, 6) && !memcmp(f + 16, tgtBssid, 6)) {
             baQueue(f, flen);                                         // action: block ack (ADDBA / DELBA), handled in tick
@@ -293,7 +311,7 @@ void WTLWireless::addbaDecline(const uint8_t *f, uint32_t flen) {
     r[29] = f[27];                              // BA parameter set as requested
     r[30] = f[28];
     put16(r + 31, 0);                           // timeout
-    txMgmt(r, sizeof(r), 13);
+    baTx(r, sizeof(r), 0x10, 0, &baSt.decl_tx, &baSt.resp_tx_prot, &baSt.resp_tx_fail);   // M7 PMF: protected under PMF
     addbaDeclined++;
 }
 
@@ -623,6 +641,7 @@ void WTLWireless::tick() {
                  lastResult);
         step(s);
     }
+    pmfService();
     secService();
     joinService();
     scanService();
@@ -683,6 +702,7 @@ void WTLWireless::publishW6() {
              baRxSessions, baBuffered, baDup, baTimeoutRelease, barRx, delbaRx, txBaState, txBaRequests, baTxStatus, txBaWin,
              txBaSsn, (int)baLastRc);
     setProperty("MtkW9Ba", b);
+    baPublish();
     setNum("MtkW6TxInFlightPeak", txInFlightPeak);
     setNum("MtkW6RxPackets", rxPackets);
     setNum("MtkW6RxBad", rxBad);
@@ -1193,7 +1213,7 @@ int WTLWireless::opResults(void *core, mtk_scan_result *out, uint32_t max, uint3
     *count = static_cast<WTLWireless *>(core)->coreResults(out, max);
     return 0;
 }
-int WTLWireless::opJoin(void *core, const mtk_join_params *p) { return static_cast<WTLWireless *>(core)->coreJoin(p); }
+int WTLWireless::opJoin(void *core, const mtk_join_params *p) { return static_cast<WTLWireless *>(core)->coreJoin(p, true); }
 int WTLWireless::opDisconnect(void *core) { return static_cast<WTLWireless *>(core)->coreDisconnect(); }
 int WTLWireless::opStatus(void *core, mtk_status *out) {
     if (!out) return -1;
@@ -1249,7 +1269,7 @@ int WTLWireless::txFrame(const uint8_t *eh, uint32_t len, mbuf_t m, const uint8_
     else memcpy(f + h + 8, bytes + 14, len - 14);
     bool mc = eh[0] & 1;
     uint8_t rate = mc ? RATE_IDX_OFDM12 : (dataRate ? dataRate : htActive ? 0 : RATE_IDX_OFDM24);
-    bool sample = !mc && (++txsSampleSeq & 63) == 0;
+    bool sample = !mc && mtk_txs_sample(++txsSampleSeq, txsSampleMask, txBaState == 2);   // M7 PMF C: mtktxsamp
     // TXD3 BCM stays clear: addr1 is the AP (mt7925_mac_write_txwi derives it from addr1), only the rate follows the DA
     txQueue(h + 8 + len - 14, LMAC_AC_BE, 2, qos ? 8 : 0, rate, false, sample, h, 0, protect);
     txPackets++;

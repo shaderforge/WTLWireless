@@ -145,6 +145,15 @@ bool WTLWireless::start(IOService *provider) {
     uint32_t rxDropArg = 0;                     // AWDL phase 0 instrumentation, off unless the boot-arg says 1
     PE_parse_boot_argn("mtkrxdrop", &rxDropArg, sizeof(rxDropArg));
     rxDropOn = rxDropArg == 1;
+    // WPA3-Personal (SAE) and PMF, off unless the boot-arg says 1 (MtkWpa3.cpp)
+    uint32_t saeBootArg = 0;
+    if (PE_parse_boot_argn("mtksae", &saeBootArg, sizeof(saeBootArg))) saeArg = saeBootArg == 1;
+    wpa3Publish();
+    // Block ack action frames protected while PMF is in force (MtkBa.cpp baTx); mtkbaprot=0 disables
+    uint32_t baProtArg = 1;
+    if (PE_parse_boot_argn("mtkbaprot", &baProtArg, sizeof(baProtArg))) baProtOn = baProtArg != 0;
+    uint32_t txsArg = 64;
+    if (PE_parse_boot_argn("mtktxsamp", &txsArg, sizeof(txsArg))) txsSampleMask = mtk_txs_mask(txsArg);
     // 0.10.0: which front end owns the data path. MtkFrontEnd "native" waits for WTLWirelessNative.kext (falls back to the
     // Ethernet front end if it declines or stays away); boot-arg mtkfe=native|ethernet overrides the plist
     if (OSString *feStr = OSDynamicCast(OSString, getProperty("MtkFrontEnd"))) feNativeWanted = feStr->isEqualTo("native");
@@ -308,6 +317,8 @@ void WTLWireless::stop(IOService *provider) {
     }
     secReset();
     mtk_zero(wantPmk, sizeof(wantPmk));
+    mtk_zero(wantSaePw, sizeof(wantSaePw));
+    saeWipe();
     mtk_zero(autoNets, sizeof(autoNets));
     // the front end (child) is stopped before its provider; its stop already removed the callbacks
     if (irqIndex >= 0) {

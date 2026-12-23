@@ -378,7 +378,7 @@ void WTLWireless::bssNote(const uint8_t *frame, uint32_t len, const char *ssid, 
     b.seen++;
     bssParseSec(b);
     b.flags &= (uint8_t)~(MTK_BSS_JOINABLE | MTK_BSS_CURRENT);
-    if (bssJoinable(b, false) || bssJoinable(b, true)) b.flags |= MTK_BSS_JOINABLE;
+    if (bssJoinable(b, false) || bssJoinable(b, true) || bssJoinable(b, true, true)) b.flags |= MTK_BSS_JOINABLE;
     if (joinState && !memcmp(b.bssid, tgtBssid, 6)) b.flags |= MTK_BSS_CURRENT;
 }
 
@@ -387,7 +387,11 @@ void WTLWireless::bssParseSec(MtkBss &b) {
     b.sec = (b.cap & 0x10) ? MTK_SEC_WEP : MTK_SEC_OPEN;
     b.akm = b.pairwise = b.group = 0;
     b.rsnCaps = 0;
+    b.akmTypes = 0;
+    b.gmgmt = b.rsnx = 0;
     b.flags &= (uint8_t)~(MTK_BSS_MFPC | MTK_BSS_MFPR);
+    for (const uint8_t *ie = b.ie, *end = b.ie + b.ieLen; ie + 2 <= end && ie + 2 + ie[1] <= end; ie += 2 + ie[1])
+        if (ie[0] == 244 && ie[1] >= 1) { b.rsnx = ie[2]; break; }       // RSNX: bit 5 SAE hash-to-element
     const uint8_t *wpa = nullptr;
     size_t wpaLen = 0;
     for (const uint8_t *ie = b.ie, *end = b.ie + b.ieLen; ie + 2 <= end && ie + 2 + ie[1] <= end; ie += 2 + ie[1]) {
@@ -399,6 +403,8 @@ void WTLWireless::bssParseSec(MtkBss &b) {
                 b.pairwise = r.pairwise;
                 b.group = r.group;
                 b.rsnCaps = r.caps;
+                b.akmTypes = r.akm_types;
+                b.gmgmt = r.gmgmt;
                 if (r.caps & MTK_RSN_CAP_MFPC) b.flags |= MTK_BSS_MFPC;
                 if (r.caps & MTK_RSN_CAP_MFPR) b.flags |= MTK_BSS_MFPR;
                 return;                                              // RSN wins over a WPA1 element
@@ -421,14 +427,19 @@ void WTLWireless::bssParseSec(MtkBss &b) {
 
 // What we can join: an open network without a key; with a PMK a WPA2 network that offers AKM PSK with pairwise
 // CCMP (EAPOL descriptor version 2) and a CCMP or TKIP group key, and does not require management frame protection
-bool WTLWireless::bssJoinable(const MtkBss &b, bool withKey) const {
+bool WTLWireless::bssJoinable(const MtkBss &b, bool withKey, bool wantSaeBss) const {
     if (!b.ssidLen) return false;
     if (!withKey) return b.sec == MTK_SEC_OPEN;
-    if (b.sec != MTK_SEC_RSN) return false;
-    if (!(b.akm & MTK_AKM_PSK) || !(b.pairwise & MTK_CIPHER_CCMP)) return false;
-    if (b.group != 4 && b.group != 2) return false;
-    if (b.flags & MTK_BSS_MFPR) return false;
-    return true;
+    if (wantSaeBss) return bssSaeOk(b);
+    return mtk_bss_psk_ok(b.sec, b.akm, b.pairwise, b.group, b.flags) != 0;
+}
+
+// M7 O5.2c: a WPA3-Personal BSS we can join with SAE: mtksae=1, RSN with AKM 8, pairwise and group CCMP, group
+// management cipher BIP-CMAC-128 (or none given: the default), PMF capable or required. FT-SAE (9) and SAE-EXT-KEY (24)
+// alone are not enough.
+bool WTLWireless::bssSaeOk(const MtkBss &b) const {
+    // SAE without PMF is not allowed (WPA3 spec 2.3); the rules are in MtkWpa3Pol.h (host tested)
+    return saeArg && mtk_bss_sae_ok(b.sec, b.akmTypes, b.pairwise, b.group, b.gmgmt, b.flags);
 }
 
 // Higher is better: signal, 5 GHz preferred, something we can join preferred

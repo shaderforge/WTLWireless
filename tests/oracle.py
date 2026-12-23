@@ -30,3 +30,21 @@ print("ptk", prf(pmk, b'Pairwise key expansion', d, 48).hex())
 f = bytearray((i * 3 + 1) & 255 for i in range(121))
 f[81:97] = b'\0' * 16
 print("mic", hmac.new(bytes(range(16)), bytes(f), hashlib.sha1).digest()[:16].hex())
+
+# M7 O5.2c: PTK for AKM 8 (SAE) / 6: IEEE 802.11 KDF-SHA-256-384 (tests/mtk_sae_test.c, test_supp_sae)
+def kdf256(k, label, ctx, bits):
+    out = b''
+    i = 1
+    while len(out) * 8 < bits:
+        out += hmac.new(k, i.to_bytes(2, 'little') + label + ctx + bits.to_bytes(2, 'little'), hashlib.sha256).digest()
+        i += 1
+    return out[:bits // 8]
+
+
+pmk = bytes(0x60 + i for i in range(32))
+aa = bytes.fromhex('02000000000a')
+spa = bytes.fromhex('02000000000b')
+an = bytes(0x90 + i for i in range(32))
+sn = bytes((0x31 * i + 7) & 255 for i in range(32))
+d = min(aa, spa) + max(aa, spa) + min(an, sn) + max(an, sn)
+print("ptk256", kdf256(pmk, b'Pairwise key expansion', d, 384).hex())

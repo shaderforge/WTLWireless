@@ -17,8 +17,9 @@ RES    := $(shell clang -print-resource-dir)/include
 
 SRCS := src/core/WTLWireless.cpp src/core/MtkChip.cpp src/core/MtkRegs.cpp src/core/MtkDma.cpp src/core/MtkFw.cpp \
         src/core/MtkScan.cpp src/core/MtkJoin.cpp src/core/MtkSec.cpp src/core/MtkNet.cpp src/core/MtkBa.cpp \
-        src/core/MtkPower.cpp src/core/WTLWirelessEth.cpp src/core/MtkUserClient.cpp \
-        src/core/MtkCrypto.c src/core/MtkSupp.c src/core/MtkSuper.c out/gen/MtkFirmware.c
+        src/core/MtkPower.cpp src/core/WTLWirelessEth.cpp src/core/MtkUserClient.cpp src/core/MtkWpa3.cpp \
+        src/core/MtkCrypto.c src/core/MtkSupp.c src/core/MtkSuper.c out/gen/MtkFirmware.c \
+        src/core/MtkCrypto256.c src/core/MtkP256.c src/core/MtkSae.c
 
 KFLAGS := $(TARGET) -mkernel -fapple-kext -nostdinc -fno-builtin -fno-common -fno-stack-protector \
           -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \

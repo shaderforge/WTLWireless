@@ -9,13 +9,23 @@ cd "$(dirname "$0")"
 OUT=../out/tests
 mkdir -p "$OUT"
 clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
-  mtk_wpa_test.c ../src/core/MtkCrypto.c ../src/core/MtkSupp.c -o "$OUT/mtk_wpa_test"
+  mtk_wpa_test.c ../src/core/MtkCrypto.c ../src/core/MtkCrypto256.c ../src/core/MtkSupp.c -o "$OUT/mtk_wpa_test"
 clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
   mtk_super_test.c ../src/core/MtkSuper.c -o "$OUT/mtk_super_test"
 clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer   mtk_rxdrop_test.c -o "$OUT/mtk_rxdrop_test"
 "$OUT/mtk_rxdrop_test" || exit 1
+clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
+  mtk_sae_test.c ../src/core/MtkCrypto.c ../src/core/MtkCrypto256.c ../src/core/MtkP256.c ../src/core/MtkSae.c ../src/core/MtkSupp.c -o "$OUT/mtk_sae_test"
+"$OUT/mtk_sae_test" | tee "$OUT/sae.txt" || exit 1
+clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
+  mtk_wpa3pol_test.c -o "$OUT/mtk_wpa3pol_test"
+"$OUT/mtk_wpa3pol_test" || exit 1
+clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
+  mtk_bapmf_test.c -o "$OUT/mtk_bapmf_test"
+"$OUT/mtk_bapmf_test" || exit 1
 "$OUT/mtk_super_test" || exit 1
 "$OUT/mtk_wpa_test" | tee "$OUT/result.txt"
+cat "$OUT/sae.txt" >> "$OUT/result.txt"
 python3 -I oracle.py > "$OUT/oracle.txt"
 bad=0
 while read -r name val; do

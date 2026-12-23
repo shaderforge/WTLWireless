@@ -141,6 +141,7 @@ private:
     uint32_t lqmTick = 0;
     bool tahoeEvents = mtkabi::kTahoeOnlyEventsDefault;   // post 0x27 / 0xaf (boot-arg mtknativelqm overrides)
     bool useCandidate = mtkabi::kTahoeOnlyEventsDefault;  // join the BSSID macOS picked (boot-arg mtknativecand overrides)
+    bool saeOn = false;                      // M7 O5.2c: boot-arg mtksae=1 (Tahoe only): WPA3-SAE joins (cipher 10, password)
     bool wclReadyEnabled = mtkabi::kWclReadyDefault;     // see MtkAbiCompat.h (boot-arg mtkwclready overrides)
     // post 0x37 + 0x31 from the next control poll. Set from setPOWER (controller, command gate) and taken in pollControl
     // (work queue timer): only through the __atomic builtins below.

@@ -51,7 +51,9 @@ struct mtk_scan_result {
     uint32_t age_ms;          // since the last beacon / probe response
 };
 
-enum { MTK_KEY_NONE = 0, MTK_KEY_PMK = 1 };
+// MTK_KEY_SAE (M7 O5.2c, boot-arg mtksae=1): WPA3-Personal with a password. Only a front end can ask for it, through the
+// ops table's join with a struct mtk_join_sae (MtkCoreApi.h) around these parameters; the user client refuses it.
+enum { MTK_KEY_NONE = 0, MTK_KEY_PMK = 1, MTK_KEY_SAE = 2 };
 
 struct mtk_join_params {
     uint32_t version;         // MTK_USER_API_VERSION

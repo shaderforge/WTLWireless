@@ -89,6 +89,7 @@ private:
     CCFaultReporter *ccFault = nullptr;
     IO80211FaultReporter *fault = nullptr;
     WTLWirelessNativeIf *iface = nullptr;
+    bool saeCaps = false;                      // mtksae=1 (Tahoe): announce PMF, WPA3-SAE and SAE H2E
     uint8_t mac[6] = {};
     uint32_t powerState = 0;                // what userland last set (apple80211_power_data +8)
     uint8_t countryCode[3] = {'X', 'Z', 0}; // Apple's "unknown country" code until the core's domain is published

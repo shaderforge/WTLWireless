@@ -270,6 +270,10 @@ bool WTLWirelessNative::start(IOService *provider) {
     OSBoolean *withIf = OSDynamicCast(OSBoolean, getProperty("MtkNativeInterface"));
     uint32_t wantIf = withIf && withIf->isTrue();
     PE_parse_boot_argn("mtknativeif", &wantIf, sizeof(wantIf));
+#if !defined(MTK_ABI_SEQUOIA)
+    uint32_t saeArg = 0;
+    if (PE_parse_boot_argn("mtksae", &saeArg, sizeof(saeArg))) saeCaps = saeArg == 1;
+#endif
     if (!mediaOK || !wantIf) {
         nativeTrace(this, "ctl:controller only (%s)", mediaOK ? "no interface requested" : "no media dictionary");
         declineCore(provider, mediaOK ? "controller only, no interface requested" : "controller only, no media dictionary");
@@ -463,6 +467,12 @@ IOReturn WTLWirelessNative::getCARD_CAPABILITIES(IO80211SkywalkInterface *, appl
     d[0x0a] = 0x04;
     d[0x0c] = 0x01;
     d[0x0d] = 0x02;
+    // mtksae=1: PMF (bit 52 = byte 0x0a bit 4), WPA3-SAE (bit 75 = byte 0x0d bit 3), SAE H2E (bit 99 = byte 0x10 bit 3).
+    if (saeCaps) {
+        d[0x0a] |= 0x10;
+        d[0x0d] |= 0x08;
+        d[0x10] |= 0x08;
+    }
     if (!capsTraced) {
         capsTraced = true;
         nativeTrace(this, "ioctl:CARD_CAPABILITIES answered");

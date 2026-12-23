@@ -475,14 +475,29 @@ IOReturn WTLWirelessNativeIf::setWCL_ASSOCIATE(apple80211AssocCandidates *d) {
     uint32_t ssidLen = load<uint32_t>(b, 0x1c), keyLen = load<uint32_t>(b, 0x44), cipher = load<uint32_t>(b, 0x48);
     if (assocTraced++ < 8) nativeTrace(ctl, "assoc:request ssidLen=%u cipher=%u keyLen=%u", ssidLen, cipher, keyLen);
     if (ssidLen == 0 || ssidLen > 32) return kIOReturnBadArgument;
-    mtk_join_params p;
-    bzero(&p, sizeof(p));
+    // M7 O5.2c (mtksae=1): WPA3-Personal. 25G332 RE (sprint/track-M7-SAE.md): auth_upper at +0x14 (0x1000 WPA3_SAE,
+    // 0x10000 AKM 24), the password in the key blob as cipher 10 (APPLE80211_CIPHER_PWD) with its length at +0x44 and the
+    // bytes at +0x50, transition-disable bits at +0x1e8. The password is never traced; only lengths and the type.
+    mtk_join_sae js;
+    bzero(&js, sizeof(js));
+    mtk_join_params &p = js.p;
     p.version = MTK_USER_API_VERSION;
     p.ssid_len = (uint8_t)ssidLen;
     memcpy(p.ssid, b + 0x20, ssidLen);
+    uint32_t authUpper = load<uint32_t>(b, 0x14);
     if (keyLen == 0) p.key_type = MTK_KEY_NONE;                                   // open network
     else if (cipher >= 6 && cipher <= 9 && keyLen == 32) { p.key_type = MTK_KEY_PMK; memcpy(p.pmk, b + 0x50, 32); }
-    else return kIOReturnUnsupported;                                             // WEP, SAE, enterprise: not offered
+    else if (saeOn && cipher == 10 && keyLen >= 1 && keyLen <= 64 && (authUpper & 0x1000)) {
+        p.key_type = MTK_KEY_SAE;
+        js.pw_len = (uint8_t)keyLen;
+        memcpy(js.pw, b + 0x50, keyLen);
+        if (b[0x1e8]) js.flags |= MTK_SAE_F_NO_PSK;                               // transition disable: WPA3 only
+        if (assocTraced < 8) nativeTrace(ctl, "assoc:sae upper=%#x td=%#x", authUpper, b[0x1e8]);
+    }
+    else {
+        if (assocTraced < 8) nativeTrace(ctl, "assoc:unsupported upper=%#x cipher=%u", authUpper, cipher);
+        return kIOReturnUnsupported;                                              // WEP, SAE without mtksae, enterprise
+    }
     // The candidate list (WCLJoinRequest::fillAssocCandidatesList / addAssocCandidates on 25G241): u32 count at +0x214,
     // entries of 18 bytes from +0x21c, the BSSID first (N-146 traced the associated AP's address there),
     // then the channel and a u16. The Family picks the BSS; a join that ignores it lands on the core's own favourite and
@@ -497,8 +512,8 @@ IOReturn WTLWirelessNativeIf::setWCL_ASSOCIATE(apple80211AssocCandidates *d) {
                                      nCand, p.bssid[0], p.bssid[1], p.bssid[2], p.bssid[3], p.bssid[4], p.bssid[5],
                                      b[0x222], b[0x223], b[0x224], b[0x225], b[0x226], b[0x227], b[0x228], b[0x229], b[0x22a], b[0x22b], b[0x22c], b[0x22d]);
     int rc = -2;
-    if (coreLoop->runAction(gatedJoin, this, &p, &rc) != kIOReturnSuccess) rc = -2;
-    bzero(&p, sizeof(p));
+    if (coreLoop->runAction(gatedJoin, this, &p, &rc) != kIOReturnSuccess) rc = -2;   // &p == &js (first member)
+    bzero(&js, sizeof(js));
     if (rc != 0) { nativeTrace(ctl, "assoc:core join=%d", rc); return rc == -1 ? kIOReturnBadArgument : kIOReturnNotReady; }
     IOLockLock(lock);
     wantSsidLen = (uint8_t)ssidLen;

@@ -130,6 +130,17 @@ used on an MT7927 that was opted in.
 - **hostap wpa_supplicant** (https://w1.fi/wpa_supplicant/, BSD): the handshake rules in `MtkSupp.h`.
 - **IEEE 802.11-2020**: management and data frame layouts, LLC/SNAP encapsulation, RSN, the 4-way
   handshake (12.7.6), block ack (9.6.5).
+- **WPA3-Personal / PMF (M7 O5.2c)**: `src/core/MtkCrypto256.c` (SHA-256, HMAC, HKDF, the 802.11 KDF, AES-CMAC, BIP),
+  `src/core/MtkP256.c` (P-256), `src/core/MtkSae.c` (SAE), the AKM 8 / IGTK parts of `src/core/MtkSupp.c` and
+  `src/core/MtkWpa3.cpp` were written for this project (ISC) from IEEE 802.11-2020 (12.4 SAE, 12.7 keys, 11.13 SA
+  Query, 12.5.4 BIP), FIPS 180-4, RFC 2104, RFC 5869, RFC 4493, SEC 2, RFC 9380 (simplified SWU) and Renes, Costello
+  and Batina, "Complete addition formulas for prime order elliptic curves" (2016). hostap's `src/common/sae.c`
+  (https://w1.fi/, BSD-3-Clause) was read as a reference for the SAE frame layout; no code was copied. The firmware
+  IGTK record (`staKeyBip` in `src/core/MtkJoin.cpp`) follows `mt7925_mcu_sta_key_tlv` of Linux mt76 (ISC).
+  Test vectors in `tests/mtk_sae_test.c`: FIPS 180-4 / RFC 4231 / RFC 5869 / RFC 4493 / RFC 5903 / RFC 9380 J.1.1
+  examples, IEEE 802.11-2020 Annex J.10, and the SAE H2E vector of hostap's `tests/test-sae` /
+  `src/common/common_module_tests.c` (BSD-3-Clause, Copyright (c) 2002-2019 Jouni Malinen and contributors; data
+  only). No GPL code; corecrypto is not used (not exported to third-party kexts).
 - `src/kmod_info.c` reproduces the `kmod_info` block Xcode generates, using Apple's
   `KMOD_EXPLICIT_DECL` macro from `<mach/kmod.h>`.
 - BlueToolFixup (acidanthera/BrcmPatchRAM, created by Dhinak G, GPL-2.0) is what lets `bluetoothd` use the controller after the Bluetooth part has loaded its firmware. Nothing from it is in this repository.

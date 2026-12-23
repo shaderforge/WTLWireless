@@ -93,6 +93,19 @@ struct mtk_fe_callbacks_v2 {
 
 // v2 table. All of the new calls run with the core work loop gate held (a front end on the shared loop is
 // already there; others use runAction). Return 0 on success, -1 bad argument, -2 busy / not ready.
+// M7 O5.2c (boot-arg mtksae=1): ops v2 join with p.key_type == MTK_KEY_SAE passes this struct (p first). The core joins an
+// AP that offers SAE (AKM 00-0F-AC:8) with SAE and management frame protection, and, unless MTK_SAE_F_NO_PSK, falls back
+// to WPA2-PSK on a BSS that offers only PSK (the PMK is derived from the password). p.pmk is ignored. The core keeps a
+// copy of the password while the network is wanted and wipes it on disconnect; the caller should wipe its struct.
+enum { MTK_SAE_F_NO_PSK = 1 };              // transition disable / WPA3-only: never PSK
+struct mtk_join_sae {
+    struct mtk_join_params p;
+    uint8_t pw_len;                         // 1..64
+    uint8_t flags;                          // MTK_SAE_F_*
+    uint8_t _pad[2];
+    uint8_t pw[64];
+};
+
 struct mtk_core_ops_v2 {
     struct mtk_core_ops v1;
     // start a scan of every channel in the domain (results go to the BSS cache, scan_done when finished)

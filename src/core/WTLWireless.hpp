@@ -31,7 +31,12 @@
 #include "MtkRxDrop.h"
 #include "MtkCoreApi.h"
 #include "MtkSupp.h"
+#include "MtkSae.h"
 #include "MtkSuper.h"
+#include "MtkBaPmf.h"
+#include "MtkWpa3Pol.h"
+#include "MtkWipe.h"
+#include "MtkWpa3Pol.h"
 
 // One WFDMA ring (mt76_queue): descriptors plus one fixed buffer per slot
 struct MtkRing {
@@ -66,6 +71,9 @@ struct MtkBss {
     uint8_t sec, akm, pairwise, group, flags;  // MtkUserApi.h MTK_SEC_* / MTK_AKM_* / MTK_CIPHER_* / MTK_BSS_*
     uint8_t probe;                             // the last frame heard was a probe response (else a beacon)
     uint16_t cap, bcnInt, rsnCaps;
+    uint32_t akmTypes;                         // M7 O5.2c: bit n = AKM 00-0F-AC:n (RSN)
+    uint8_t gmgmt;                             // group management cipher (6 = BIP-CMAC-128), 0 = not given
+    uint8_t rsnx;                              // first octet of the RSNX element (bit 5 SAE H2E), 0 = none
     uint32_t lastSeen;                         // ticks
     uint32_t seenGen;                          // bssGen of the scan that last heard it
     uint16_t seen, ieLen;
@@ -151,7 +159,8 @@ private:
     static int8_t rxRssi(const uint8_t *p, uint32_t len, uint32_t rxd1);
     static uint32_t rxFrameOffset(uint32_t rxd1, uint32_t rxd2);
     int bssScore(const MtkBss &b) const;
-    bool bssJoinable(const MtkBss &b, bool withKey) const;
+    bool bssJoinable(const MtkBss &b, bool withKey, bool sae = false) const;
+    bool bssSaeOk(const MtkBss &b) const;
     void publishScan();
     void noteEvent(const uint8_t *p, uint32_t len);
     void macInitBand(int band);
@@ -181,7 +190,7 @@ private:
     int cmPickSaved(int *net);
     void cmResult(uint32_t result);
     int coreScan();
-    int coreJoin(const mtk_join_params *p);
+    int coreJoin(const mtk_join_params *p, bool fromFrontEnd = false);
     int coreDisconnect();
     int coreSetMac(const uint8_t m[6]);
     void coreStatus(mtk_status *out);
@@ -198,6 +207,26 @@ private:
     static int secInstallPtk(void *ctx, const uint8_t tk[16]);
     static int secInstallGtk(void *ctx, int keyid, const uint8_t *gtk, size_t gtklen, const uint8_t rsc[8]);
     static void secRandom(void *ctx, uint8_t *buf, size_t n);
+    static int secInstallIgtk(void *ctx, int keyid, const uint8_t igtk[16], const uint8_t ipn[6]);
+    // MtkWpa3.cpp: M7 O5.2c WPA3-Personal (SAE, AKM 8) and PMF (IGTK / BIP, SA Query), boot-arg mtksae=1
+    void wpa3Choose();
+    void saeKeepCounters();
+    void secTransitionDisable();
+    void wipeSecrets();
+    bool tdFor(const uint8_t *ssid, uint8_t len) const;
+    size_t ownRsnIe(uint8_t *out);
+    size_t ownRsnxe(uint8_t *out);
+    void saeAuthStart();
+    void saeSend(bool confirm);
+    void saeAuthService();
+    void saeNoteAuth(const uint8_t *f, uint32_t n);
+    void saeWipe();
+    bool txMgmtProt(uint8_t *frame, uint32_t len, uint8_t subtype, uint8_t qIdx = 0x10, uint8_t tid = 0);
+    bool pmfPnCheck(bool hasPn, uint64_t pn);
+    bool pmfRxMgmt(const uint8_t *f, uint32_t flen, bool decrypted, uint32_t secMode, bool hasPn, uint64_t pn);
+    void pmfService();
+    int staKeyBip(bool add);
+    void wpa3Publish();
 
     // MtkPower.cpp: CLC + per-rate TX power limits
     int readEeprom(uint32_t offset, uint8_t *val);
@@ -283,6 +312,8 @@ private:
     void baQueue(const uint8_t *f, uint32_t flen);
     void baService();
     void txBaRequest();
+    bool baTx(uint8_t *r, uint32_t len, uint8_t qIdx, uint8_t tid, uint32_t *n, uint32_t *prot, uint32_t *fail);
+    void baPublish();
     void rxBaStart(uint8_t tid, uint16_t ssn, uint16_t size);
     void rxBaStop(uint8_t tid);
     void rxBaReleaseSlot(MtkRxTid &t, int idx);
@@ -395,6 +426,44 @@ private:
     void (*feScanDone)(void *ctx, int status, uint32_t count) = nullptr;
     void (*feJoinResult)(void *ctx, int result, const uint8_t bssid[6]) = nullptr;
 
+    // M7 O5.2c WPA3-Personal / PMF (MtkWpa3.cpp). Secrets: wantSaePw, sae, saePmk, igtk, curGtk; none is logged or published
+    bool saeArg = false;                       // boot-arg mtksae=1
+    bool wantSae = false, wantSaeNoPsk = false;
+    uint8_t wantSaePw[64] = {}, wantSaePwLen = 0;
+    uint8_t tgtAkm = 2;                        // AKM suite type of this join: 2 PSK, 8 SAE
+    bool tgtMfp = false, tgtMfpr = false, tgtH2e = false;
+    uint8_t tgtRsnxe[258] = {};                // the AP's RSNX element (beacon), any length, for the message 3 check
+    uint16_t tgtRsnxeLen = 0;
+    mtk_sae sae = {};
+    uint8_t saePmk[32] = {};
+    bool saeConfirmSent = false;
+    struct AuthEvt { uint16_t len; uint8_t f[512]; };
+    AuthEvt saeQ[4];
+    uint8_t saeQHead = 0, saeQTail = 0;
+    uint32_t saeCommits = 0, saeConfirms = 0, saeOk = 0, saeFails = 0, saeTokens = 0, saeQDropped = 0, saeLastStatus = 0;
+    uint32_t pmfSpoofDrop = 0;                 // management frames with our BSSID in A3 from another transmitter
+    uint32_t saeIgnored = 0, saeBadCommits = 0, saeBadConfirms = 0, saeAlgIgnored = 0, saeSync = 0, saeDeadlineHits = 0, saeRxBad = 0;
+    uint8_t tdSsid[32] = {}, tdSsidLen = 0;    // network whose AP sent transition disable (WPA3 only from then on)
+    uint32_t tdSeen = 0, tdApplied = 0;
+    uint64_t rxPnMgmt = 0;                     // replay counter of protected unicast management frames
+    bool pmfPnOn = true;                       // boot-arg mtkpmfpn=0 disables replay check
+    uint32_t pmfPnOk = 0, pmfPnReplay = 0, pmfPnMissing = 0;
+    uint32_t saqReplyDropped = 0;
+    uint32_t joinKeyRefused = 0;               // joins stopped by mtk_join_keys_ok (would have been PSK without a PMK)
+    // PMF: the IGTK (software BIP check of broadcast deauth / disassoc, and the firmware copy as Linux mt7925 does it)
+    bool igtkSet = false, pendingIgtkSet = false;
+    uint8_t igtk[16] = {}, igtkId = 0, pendingIgtk[16] = {}, pendingIgtkId = 0, curGtk[16] = {};
+    bool curGtkSet = false;
+    uint64_t igtkIpn = 0, pendingIgtkIpn = 0;
+    int igtkFwRc = 0;
+    // SA Query (802.11-2020 11.13): answer the AP's requests; probe the AP after an unprotected deauth / disassoc
+    bool saqActive = false, saqSendPending = false;
+    mtk_saq_replies saqReplyQ = {};
+    mtk_saq_ids saqIds = {};
+    uint32_t saqStartedAt = 0, saqLastTx = 0;
+    uint32_t saqRx = 0, saqReplies = 0, saqProbes = 0, saqTimeouts = 0, pmfUnprotDrop = 0, bipOk = 0, bipBad = 0,
+             bipReplay = 0;
+
     // W2 WPA2-PSK
     mtk_supp supp = {};
     bool suppActive = false, ptkInstalled = false;
@@ -467,6 +536,7 @@ private:
 
     // 0.6.1 TX diagnostics: sampled TX status (rate, power, tries) and TX-free attempt counts
     uint32_t txsRecords = 0, txsAckErr = 0, txsCountSum = 0, txsSampleSeq = 0;
+    uint32_t txsSampleMask = 63;               // boot-arg mtktxsamp (MtkBaPmf.h mtk_txs_mask)
     uint32_t txsMode[16] = {}, txsMcs[16] = {}, txsNss[4] = {}, txsBw[4] = {};
     int32_t txsPwrSum = 0;
     uint32_t txsLast[8] = {};
@@ -483,6 +553,10 @@ private:
     uint32_t txBaNextTick = 0, txBaRequests = 0, baTxStatus = 0xffff, baLastRc = 0;
     uint32_t baRxSessions = 0, baTxSessions = 0, baDup = 0, baBuffered = 0, baTimeoutRelease = 0;
     uint32_t barRx = 0, delbaRx = 0;
+    // M7 PMF: block ack action frames go out CCMP protected while PMF is in force (boot-arg mtkbaprot=0: as before)
+    bool baProtOn = true;
+    uint8_t rxBaDialog[8] = {};                // dialog token of the running RX session per TID (repeat detection)
+    mtk_ba_stats baSt = {};                    // MtkW9BaPmf
     // block-ack action frames wait here for tick(): firmware commands never run inside the RX path
     struct BaEvt { uint8_t f[40]; uint32_t len; };
     BaEvt baQ[8];

@@ -68,6 +68,10 @@ bool WTLWirelessNativeIf::init() {
     __atomic_store_n(&wclReadyPending, wclReadyEnabled, __ATOMIC_RELEASE);   // once after start, from the first control poll with the data path up
     v = useCandidate;
     if (PE_parse_boot_argn("mtknativecand", &v, sizeof(v))) useCandidate = v != 0;
+#if !defined(MTK_ABI_SEQUOIA)
+    v = 0;
+    if (PE_parse_boot_argn("mtksae", &v, sizeof(v))) saeOn = v == 1;   // M7 O5.2c, the 0x1ba layout is from 25G332
+#endif
     return lock != nullptr && bssSnap != nullptr && beaconMsg != nullptr;
 }
 
