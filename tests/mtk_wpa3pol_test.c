@@ -215,6 +215,29 @@ static void test_n6_saq(void) {
     CHECK(pushed == MTK_SAQ_REPLIES - 1);                // bounded
 }
 
+static void test_comeback_and_ie_fit(void) {
+    // PMF Association Comeback Time (EID 56, len 5, type 3)
+    static const uint8_t ies[] = { 1, 2, 0x82, 0x84, 56, 5, 3, 0xe8, 0x03, 0x00, 0x00 };
+    static const uint8_t other_ti[] = { 56, 5, 2, 0x10, 0x00, 0x00, 0x00 };
+    uint32_t tu = 0;
+    CHECK(mtk_comeback_tu(ies, sizeof(ies), &tu) == 1 && tu == 1000);
+    CHECK(mtk_comeback_tu(other_ti, sizeof(other_ti), &tu) == 0);
+    CHECK(mtk_comeback_tu(NULL, 0, &tu) == 0);
+
+    // mtk_ie_fit: keep RSNXE (244) past byte 512 by dropping non-WPA/WMM vendor elements first
+    uint8_t big[620], out[512];
+    uint32_t o = 0;
+    big[o++] = 0; big[o++] = 4; memcpy(big + o, "test", 4); o += 4;
+    for (int i = 0; i < 4; i++) {                        // 4 * 142 = 568 bytes of non-WPA/WMM vendor IEs
+        big[o++] = 0xdd; big[o++] = 140;
+        memset(big + o, 0x42, 140);
+        o += 140;
+    }
+    big[o++] = 244; big[o++] = 1; big[o++] = 0x20;       // RSNXE (H2E bit) past byte 512
+    uint32_t n = mtk_ie_fit(big, o, out, sizeof(out));
+    CHECK(n == 6 + 3 && out[6] == 244 && out[7] == 1 && out[8] == 0x20);
+}
+
 int main(void) {
     test_k1();
     test_k2();
@@ -223,6 +246,7 @@ int main(void) {
     test_m4();
     test_m3();
     test_n6_saq();
+    test_comeback_and_ie_fit();
     printf("mtk_wpa3pol_test: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }

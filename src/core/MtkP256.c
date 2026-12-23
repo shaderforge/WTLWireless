@@ -207,6 +207,8 @@ void mtk_fe_sub(mtk_fe *r, const mtk_fe *a, const mtk_fe *b) {
     add8(t, d, P);
     cmov8(d, t, br);
     memcpy(r->v, d, sizeof(d));
+    mtk_wipe32(d, sizeof(d));
+    mtk_wipe32(t, sizeof(t));
 }
 
 void mtk_fe_mul(mtk_fe *r, const mtk_fe *a, const mtk_fe *b) { mont_mul(r->v, a->v, b->v, P, PINV); }
@@ -259,7 +261,9 @@ uint32_t mtk_fe_is_square(const mtk_fe *a) {
 uint32_t mtk_fe_is_odd(const mtk_fe *a) {
     uint32_t t[8];
     fe_from_mont(t, a);
-    return t[0] & 1;
+    uint32_t odd = t[0] & 1;
+    mtk_wipe32(t, sizeof(t));
+    return odd;
 }
 
 void mtk_fe_cmov(mtk_fe *r, const mtk_fe *a, uint32_t c) { cmov8(r->v, a->v, c); }

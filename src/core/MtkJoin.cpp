@@ -561,6 +561,7 @@ bool WTLWireless::joinStart(int idx) {
     rocHeld = true;
     joinHtPass = htOn && apHt;
     joinTries = 0;
+    assocComebackRetries = 0;
     joinState = 1;
     joinDeadline = ticks + JOIN_ROC_TICKS;
     joins++;
@@ -607,11 +608,25 @@ void WTLWireless::joinService() {
     }
     case 3: {                                   // association
         if (mgmtLen) {
+            uint32_t mlen = mgmtLen;
             uint16_t st = le16(mgmt + 26), a = (uint16_t)(le16(mgmt + 28) & 0x3fff);
             mgmtLen = 0;
             wantFc = 0;
             if (joinHtPass) setNum("MtkW8AssocHtStatus", st);
             setNum("MtkW5AssocStatus", st);
+            if (st == 30 && tgtMfp && assocComebackRetries < 3) {
+                // PMF (802.11-2020 11.3.5.3): AP still has an active SA; wait for the Association Comeback Time and retry
+                uint32_t tu = 0;
+                mtk_comeback_tu(mlen > 30 ? mgmt + 30 : nullptr, mlen > 30 ? mlen - 30 : 0, &tu);
+                if (!tu) tu = 1000;
+                uint32_t waitMs = tu + (tu >> 5) + 50;
+                if (waitMs < 100) waitMs = 100;
+                if (waitMs > 5000) waitMs = 5000;
+                assocComebackRetries++;
+                joinTries = 0;
+                joinPhaseEnd = ticks + waitMs;
+                return;
+            }
             if (st) {
                 if (joinHtPass) { joinHtPass = false; joinTries = 0; sendAssoc(); return; }   // legacy retry
                 joinFail(MTK_JOIN_ASSOC_REJECT);
@@ -712,6 +727,7 @@ void WTLWireless::joinTeardown(uint16_t reason) {
     linkUp = false;
     portOpen = false;
     joinState = 0;
+    assocComebackRetries = 0;
     secReset();
     saeWipe();
     for (uint8_t t = 0; t < 8; t++) rxBaStop(t);
@@ -917,11 +933,12 @@ int WTLWireless::coreJoin(const mtk_join_params *p, bool fromFrontEnd) {
     if (js && (js->pw_len < 1 || js->pw_len > 64)) return -1;
     if (fwDead || !timer) return -2;
     bool hasPmk = p->key_type == MTK_KEY_PMK;
+    bool jsNoPsk = js && ((js->flags & MTK_SAE_F_NO_PSK) || tdFor(p->ssid, p->ssid_len));
     if (js) {
         // the same network with the same password and the same flags: nothing to do
         bool sameSae = wantActive && !onFallback && joinState == 5 && wantSae && tgtSsidLen == p->ssid_len &&
                        !memcmp(tgtSsid, p->ssid, p->ssid_len) && wantSaePwLen == js->pw_len &&
-                       mtk_ct_equal(wantSaePw, js->pw, js->pw_len) && wantSaeNoPsk == ((js->flags & MTK_SAE_F_NO_PSK) != 0);
+                       mtk_ct_equal(wantSaePw, js->pw, js->pw_len) && wantSaeNoPsk == jsNoPsk;
         bool bg = false;
         for (int i = 0; i < 6; i++) if (p->bssid[i]) bg = true;
         if (sameSae && (!bg || !memcmp(tgtBssid, p->bssid, 6))) return 0;
@@ -942,7 +959,7 @@ int WTLWireless::coreJoin(const mtk_join_params *p, bool fromFrontEnd) {
     wantSae = wantSaeNoPsk = false;
     if (js) {
         wantSae = true;
-        wantSaeNoPsk = (js->flags & MTK_SAE_F_NO_PSK) != 0;
+        wantSaeNoPsk = jsNoPsk;
         memcpy(wantSaePw, js->pw, js->pw_len);
         wantSaePwLen = js->pw_len;
         if (!wantSaeNoPsk) {

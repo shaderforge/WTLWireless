@@ -369,10 +369,7 @@ void WTLWireless::bssNote(const uint8_t *frame, uint32_t len, const char *ssid, 
     if (rssi != -127) b.rssi = rssi;
     b.bcnInt = le16(frame + 32);
     b.cap = le16(frame + 34);
-    uint32_t n = len - 36;
-    if (n > sizeof(b.ie)) n = sizeof(b.ie);
-    memcpy(b.ie, frame + 36, n);
-    b.ieLen = (uint16_t)n;
+    b.ieLen = (uint16_t)mtk_ie_fit(frame + 36, len - 36, b.ie, (uint32_t)sizeof(b.ie));
     b.lastSeen = ticks;
     b.seenGen = bssGen;
     b.seen++;

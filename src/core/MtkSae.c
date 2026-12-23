@@ -354,6 +354,7 @@ int mtk_sae_rx_commit(struct mtk_sae *s, uint16_t status, const uint8_t *body, s
         mtk_zero(s->peer_elem_b, sizeof(s->peer_elem_b));
         return bad_commit(s);
     }
+    s->have_peer_commit = 1;
     return MTK_SAE_RX_SEND_CONFIRM;
 }
 
@@ -366,8 +367,8 @@ static void confirm_mac(const struct mtk_sae *s, uint16_t sc, int own_first, uin
 }
 
 size_t mtk_sae_write_confirm(struct mtk_sae *s, uint8_t *out, size_t cap) {
-    if (cap < MTK_SAE_CONFIRM_LEN || (s->state != MTK_SAE_COMMITTED && s->state != MTK_SAE_CONFIRMED &&
-                                      s->state != MTK_SAE_ACCEPTED))
+    if (!s->have_peer_commit || cap < MTK_SAE_CONFIRM_LEN ||
+        (s->state != MTK_SAE_COMMITTED && s->state != MTK_SAE_CONFIRMED && s->state != MTK_SAE_ACCEPTED))
         return 0;
     if (s->state == MTK_SAE_ACCEPTED) s->send_confirm = 0xffff;   // 802.11-2020 12.4.8.6.6 (R1 N1)
     else if (s->send_confirm < 0xffff) s->send_confirm++;

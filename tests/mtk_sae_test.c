@@ -448,6 +448,10 @@ static void test_sae(void) {
         apn = mtk_sae_write_commit(&ap, apc, sizeof(apc));                                            \
     } while (0)
     FRESH(0);
+    {
+        uint8_t cf[MTK_SAE_CONFIRM_LEN];
+        expect("SAE write_confirm refuses before peer commit arrives", mtk_sae_write_confirm(&sta, cf, sizeof(cf)) == 0);
+    }
     expect("SAE status 77 (unsupported group) fails", mtk_sae_rx_commit(&sta, 77, apc, 2) == MTK_SAE_RX_FAIL &&
                                                          sta.last_status == 77 && sta.state == MTK_SAE_FAILED);
     FRESH(0);

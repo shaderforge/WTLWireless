@@ -141,6 +141,54 @@ static inline int mtk_saq_reply_pop(struct mtk_saq_replies *q, uint8_t id[2]) {
     return 1;
 }
 
+// ---- PMF Association Comeback Time (802.11-2020 9.4.2.48) -----------------------------------------------------------------
+// Timeout Interval element (EID 56, length 5): type 3 = Association Comeback Time in TUs (1 TU = 1024 us).
+static inline int mtk_comeback_tu(const uint8_t *ie, uint32_t len, uint32_t *tu) {
+    if (!ie) return 0;
+    for (const uint8_t *p = ie, *end = ie + len; p + 2 <= end && p + 2 + p[1] <= end; p += 2 + p[1]) {
+        if (p[0] == 56 && p[1] == 5 && p[2] == 3) {
+            if (tu) *tu = (uint32_t)p[3] | ((uint32_t)p[4] << 8) | ((uint32_t)p[5] << 16) | ((uint32_t)p[6] << 24);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// ---- BSS element cache fit (512 bytes per BSS) ----------------------------------------------------------------------------
+// Large beacons can exceed 512 bytes so late elements such as RSNXE (244) would be truncated. Drop whole elements of the
+// least useful kinds first (non-WPA/WMM vendor elements, Multiple BSSID 71, RNR 201) until the rest fits.
+static inline int mtk_ie_drop_class(const uint8_t *e) {
+    if (e[0] == 0xdd) {
+        if (e[1] >= 4 && e[2] == 0x00 && e[3] == 0x50 && e[4] == 0xf2 && (e[5] == 1 || e[5] == 2)) return 0;
+        return 1;
+    }
+    if (e[0] == 71) return 2;
+    if (e[0] == 201) return 3;
+    return 0;
+}
+
+static inline uint32_t mtk_ie_fit(const uint8_t *ie, uint32_t len, uint8_t *dst, uint32_t cap) {
+    uint32_t whole = 0;
+    while (whole + 2 <= len && whole + 2u + ie[whole + 1] <= len) whole += 2u + ie[whole + 1];
+    if (whole <= cap) { memcpy(dst, ie, whole); return whole; }
+    int dropUpTo = 0;
+    uint32_t need = whole;
+    for (int cls = 1; cls <= 3 && need > cap; cls++) {
+        for (uint32_t o = 0; o < whole; o += 2u + ie[o + 1])
+            if (mtk_ie_drop_class(ie + o) == cls) need -= 2u + ie[o + 1];
+        dropUpTo = cls;
+    }
+    uint32_t n = 0;
+    for (uint32_t o = 0; o < whole; o += 2u + ie[o + 1]) {
+        int c = mtk_ie_drop_class(ie + o);
+        if (c && c <= dropUpTo) continue;
+        if (n + 2u + ie[o + 1] > cap) break;
+        memcpy(dst + n, ie + o, 2u + ie[o + 1]);
+        n += 2u + ie[o + 1];
+    }
+    return n;
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -473,11 +473,12 @@ IOReturn WTLWirelessNativeIf::setWCL_ASSOCIATE(apple80211AssocCandidates *d) {
     if (!bound || !ops || !core || !coreLoop) return kIOReturnNotReady;
     const uint8_t *b = (const uint8_t *)d;
     uint32_t ssidLen = load<uint32_t>(b, 0x1c), keyLen = load<uint32_t>(b, 0x44), cipher = load<uint32_t>(b, 0x48);
-    if (assocTraced++ < 8) nativeTrace(ctl, "assoc:request ssidLen=%u cipher=%u keyLen=%u", ssidLen, cipher, keyLen);
+    // Do not trace password length when cipher == 10 (APPLE80211_CIPHER_PWD), only whether a key is present
+    if (assocTraced++ < 8) nativeTrace(ctl, "assoc:request ssidLen=%u cipher=%u keyLen=%u", ssidLen, cipher, cipher == 10 ? (keyLen ? 1u : 0u) : keyLen);
     if (ssidLen == 0 || ssidLen > 32) return kIOReturnBadArgument;
     // M7 O5.2c (mtksae=1): WPA3-Personal. 25G332 RE (sprint/track-M7-SAE.md): auth_upper at +0x14 (0x1000 WPA3_SAE,
     // 0x10000 AKM 24), the password in the key blob as cipher 10 (APPLE80211_CIPHER_PWD) with its length at +0x44 and the
-    // bytes at +0x50, transition-disable bits at +0x1e8. The password is never traced; only lengths and the type.
+    // bytes at +0x50, transition-disable bits at +0x1e8. The password and its length are never traced.
     mtk_join_sae js;
     bzero(&js, sizeof(js));
     mtk_join_params &p = js.p;
@@ -485,13 +486,13 @@ IOReturn WTLWirelessNativeIf::setWCL_ASSOCIATE(apple80211AssocCandidates *d) {
     p.ssid_len = (uint8_t)ssidLen;
     memcpy(p.ssid, b + 0x20, ssidLen);
     uint32_t authUpper = load<uint32_t>(b, 0x14);
-    if (keyLen == 0) p.key_type = MTK_KEY_NONE;                                   // open network
+    if (keyLen == 0 && cipher != 10 && !(authUpper & 0x1000)) p.key_type = MTK_KEY_NONE;   // open network (never an SAE request with empty password)
     else if (cipher >= 6 && cipher <= 9 && keyLen == 32) { p.key_type = MTK_KEY_PMK; memcpy(p.pmk, b + 0x50, 32); }
     else if (saeOn && cipher == 10 && keyLen >= 1 && keyLen <= 64 && (authUpper & 0x1000)) {
         p.key_type = MTK_KEY_SAE;
         js.pw_len = (uint8_t)keyLen;
         memcpy(js.pw, b + 0x50, keyLen);
-        if (b[0x1e8]) js.flags |= MTK_SAE_F_NO_PSK;                               // transition disable: WPA3 only
+        if (b[0x1e8] || !(authUpper & 0x08)) js.flags |= MTK_SAE_F_NO_PSK;        // transition disable or WPA3-only (no WPA2_PSK bit)
         if (assocTraced < 8) nativeTrace(ctl, "assoc:sae upper=%#x td=%#x", authUpper, b[0x1e8]);
     }
     else {

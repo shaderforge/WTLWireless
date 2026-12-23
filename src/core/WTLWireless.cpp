@@ -152,6 +152,9 @@ bool WTLWireless::start(IOService *provider) {
     // Block ack action frames protected while PMF is in force (MtkBa.cpp baTx); mtkbaprot=0 disables
     uint32_t baProtArg = 1;
     if (PE_parse_boot_argn("mtkbaprot", &baProtArg, sizeof(baProtArg))) baProtOn = baProtArg != 0;
+    // CCMP replay check of protected unicast management frames; mtkpmfpn=0 disables
+    uint32_t pmfPnArg = 1;
+    if (PE_parse_boot_argn("mtkpmfpn", &pmfPnArg, sizeof(pmfPnArg))) pmfPnOn = pmfPnArg != 0;
     uint32_t txsArg = 64;
     if (PE_parse_boot_argn("mtktxsamp", &txsArg, sizeof(txsArg))) txsSampleMask = mtk_txs_mask(txsArg);
     // 0.10.0: which front end owns the data path. MtkFrontEnd "native" waits for WTLWirelessNative.kext (falls back to the

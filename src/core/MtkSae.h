@@ -76,6 +76,7 @@ struct mtk_sae_params {
 struct mtk_sae {
     int state;
     int h2e;
+    int have_peer_commit;
     uint8_t own[6], peer[6];
     mtk_pt pwe;
     mtk_sc rand, own_scalar, peer_scalar;

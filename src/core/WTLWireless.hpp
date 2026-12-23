@@ -463,6 +463,7 @@ private:
     uint32_t saqStartedAt = 0, saqLastTx = 0;
     uint32_t saqRx = 0, saqReplies = 0, saqProbes = 0, saqTimeouts = 0, pmfUnprotDrop = 0, bipOk = 0, bipBad = 0,
              bipReplay = 0;
+    uint8_t assocComebackRetries = 0;          // PMF status 30 (Association Rejected Temporarily) retries in this join
 
     // W2 WPA2-PSK
     mtk_supp supp = {};

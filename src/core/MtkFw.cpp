@@ -544,6 +544,7 @@ bool WTLWireless::pciFlr() {
 void WTLWireless::quiesce(const char *why) {
     if (quiesced || !pci || !mmio || !chipConfirmed) return;
     quiesced = true;
+    wipeSecrets();
     if (timer) timer->cancelTimeout();
     if (irqIndex >= 0) pci->disableInterrupt(irqIndex);
     rawWrite(WFDMA0_HOST_INT_ENA, 0);
